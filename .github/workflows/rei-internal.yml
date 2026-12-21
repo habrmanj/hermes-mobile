@@ -1,0 +1,89 @@
+name: Rei Mobile internal bundle
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: Unused positive Google Play version code
+        type: number
+        required: true
+        default: 1
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    if: >-
+      github.repository == 'habrmanj/hermes-mobile' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'ci/rei-internal'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      VERSION_CODE: ${{ github.event_name == 'pull_request' && '1' || inputs.version_code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          validate-wrappers: true
+          cache-read-only: true
+
+      # Only the disposable runner checkout gets the fork's Play identity.
+      # Keep the Kotlin namespace, component class names and intent actions.
+      - name: Set Rei Mobile package, launcher shortcuts and display name
+        shell: python
+        run: |
+          import os
+          import re
+          from pathlib import Path
+
+          code = os.environ["VERSION_CODE"]
+          if not re.fullmatch(r"[1-9][0-9]{0,9}", code) or int(code) > 2100000000:
+              raise SystemExit("Invalid Play version code")
+
+          def replace_once(path, old, new):
+              source = path.read_text()
+              if source.count(old) != 1:
+                  raise SystemExit(f"Review the upstream packaging in {path}")
+              path.write_text(source.replace(old, new))
+
+          replace_once(Path("app/build.gradle.kts"), 'applicationId = "com.m57.hermescontrol"',
+                       'applicationId = "cz.r3i.hermes"')
+          res = Path("app/src/main/res")
+          shortcuts = res / "xml/shortcuts.xml"
+          original = shortcuts.read_text()
+          updated = original.replace('android:targetPackage="com.m57.hermescontrol"',
+                                     'android:targetPackage="cz.r3i.hermes"')
+          if original == updated or 'android:targetPackage="com.m57.hermescontrol' in updated:
+              raise SystemExit("Review launcher shortcuts")
+          shortcuts.write_text(updated)
+          for path in res.glob("values*/strings.xml"):
+              source = path.read_text()
+              updated = re.sub(r'(<string name="(?:app_name|settings_about_app_name)">)[^<]+',
+                               r'\g<1>Rei Mobile', source)
+              if source != updated:
+                  path.write_text(updated)
+          if '<string name="app_name">Rei Mobile</string>' not in (res / "values/strings.xml").read_text():
+              raise SystemExit("Review the default app label")
+
+      - name: Build unsigned Play bundle
+        run: |
+          ./gradlew :app:bundleRelease -PplayDistribution=true \
+            -PversionName="$(cat release-version.txt)-rei.$VERSION_CODE" \
+            -PversionCode="$VERSION_CODE" --no-build-cache
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rei-play-unsigned-${{ env.VERSION_CODE }}
+          path: app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
