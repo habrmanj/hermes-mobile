@@ -68,6 +68,9 @@ data class ToolOutputRiskData(
 enum class MessageProvenance {
     UNKNOWN,
     LOCAL_PENDING,
+
+    /** A direct live voice exchange, kept for display on this device only. */
+    LOCAL_VOICE,
 }
 
 data class ChatMessage(

@@ -8764,6 +8764,48 @@ class ChatViewModelTest {
         }
 
     @Test
+    fun liveVoiceHistoryPersistsInTheOpeningChatAndIgnoresLaterOwners() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            val owner = DataScope("connection", "https://example.test", "main")
+            every { AuthManager.currentDataScope() } returns owner
+            val append = viewModel.beginLiveVoiceHistory()
+            val question =
+                ChatMessage(
+                    role = MessageRole.USER,
+                    content = "Can you hear me?",
+                    messageProvenance = MessageProvenance.LOCAL_VOICE,
+                )
+            val reply = question.copy(id = "spoken-reply", role = MessageRole.ASSISTANT, content = "Yes.")
+            append(question)
+            append(reply)
+            advanceUntilIdle()
+            val expected = listOf(question.id, reply.id)
+            assertEquals(
+                expected,
+                viewModel.uiState.value.messages
+                    .takeLast(2)
+                    .map { it.id },
+            )
+            assertEquals(expected, fakeRepo.loadMessages(sessionId).takeLast(2).map { it.id })
+
+            every { AuthManager.currentDataScope() } returns owner.copy(activeProfileId = "other")
+            append(reply.copy(id = "wrong-profile"))
+            advanceUntilIdle()
+            assertEquals(expected, fakeRepo.loadMessages(sessionId).takeLast(2).map { it.id })
+
+            every { AuthManager.currentDataScope() } returns owner
+            viewModel.switchSession("other-chat")
+            append(reply.copy(id = "wrong-chat"))
+            advanceUntilIdle()
+            assertTrue(
+                viewModel.uiState.value.messages
+                    .none { it.id == "wrong-chat" },
+            )
+            assertTrue(fakeRepo.loadMessages("other-chat").none { it.id == "wrong-chat" })
+        }
+
+    @Test
     fun paging_coldRestartAnchoredLocalCommandRetainsRecordedPositionAcrossRefresh() =
         runTest {
             val predecessor =

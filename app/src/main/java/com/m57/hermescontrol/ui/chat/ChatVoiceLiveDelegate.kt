@@ -128,6 +128,9 @@ class ChatVoiceLiveDelegate(
     @Volatile
     private var delegatedThrough: LiveTranscriptFragment? = null
 
+    @Volatile
+    private var callHistory: GptLiveHistory? = null
+
     private var startJob: Job? = null
     private var tickerJob: Job? = null
     private var audioRouteJob: Job? = null
@@ -170,7 +173,10 @@ class ChatVoiceLiveDelegate(
     }
 
     /** Start a full-duplex Live Voice call with the resolved (or overridden) live engine. */
-    fun startCall(engineOverride: VoiceLiveMode? = null) {
+    fun startCall(
+        engineOverride: VoiceLiveMode? = null,
+        appendSpokenLine: (ChatMessage) -> Unit = {},
+    ) {
         if (_uiState.value.isActive) return
         val scope = scopeProvider() ?: return
         val statusSnapshot = _status.value
@@ -232,7 +238,8 @@ class ChatVoiceLiveDelegate(
                 }
             }
 
-        val handlers = buildHandlers()
+        callHistory = if (engine == VoiceLiveMode.GPT_LIVE) GptLiveHistory(appendSpokenLine) else null
+        val handlers = buildHandlers(callHistory)
         val transport = transportFactory.create(engine, scope, handlers, coroutineScope)
         activeTransport = transport
 
@@ -364,13 +371,14 @@ class ChatVoiceLiveDelegate(
         }
     }
 
-    private fun buildHandlers(): VoiceLiveHandlers =
+    private fun buildHandlers(history: GptLiveHistory?): VoiceLiveHandlers =
         object : VoiceLiveHandlers {
             override suspend fun onDelegation(
                 delegationId: String,
                 context: List<LiveTranscriptFragment>,
                 options: VoiceLiveDelegationOptions?,
             ) {
+                if (history !== callHistory) return
                 val transport = activeTransport ?: return
                 if (options?.action == VoiceLiveDelegationAction.CANCEL) {
                     delegationGen.incrementAndGet()
@@ -409,7 +417,9 @@ class ChatVoiceLiveDelegate(
                 }
 
                 val voiceContext = (heard.context + words.restatement).trim().ifEmpty { null }
+                history?.flushBefore(heard.through)
                 val submitResult = submitDelegatedPrompt(prompt, voiceContext, generation)
+                if (submitResult.accepted) history?.delegated(heard.through)
                 if (generation != delegationGen.get()) return
                 if (submitResult.voiceStopped) {
                     endCall("voice_stopped")
@@ -442,6 +452,8 @@ class ChatVoiceLiveDelegate(
             }
 
             override fun onTranscript(fragment: LiveTranscriptFragment) {
+                if (history !== callHistory) return
+                history?.record(fragment)
                 val text = fragment.text.trim()
                 if (text.isEmpty()) return
                 _uiState.update { state ->
@@ -561,6 +573,8 @@ class ChatVoiceLiveDelegate(
         audioRouteJob = null
 
         val transport = activeTransport
+        val history = callHistory
+        callHistory = null
         activeTransport = null
         activeCallScope = null
         activeDelegationId = null
@@ -577,6 +591,7 @@ class ChatVoiceLiveDelegate(
         activeAudioRouter = null
         runCatching { router?.release() }
         runCatching { serviceController.stop() }
+        history?.finish()
 
         _uiState.value =
             if (keepError != null) {

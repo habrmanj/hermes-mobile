@@ -10,6 +10,7 @@ import com.m57.hermescontrol.data.model.VoiceLiveStatusResponse
 import com.m57.hermescontrol.data.remote.NetworkResult
 import com.m57.hermescontrol.data.repository.VoiceLiveGrantCache
 import com.m57.hermescontrol.data.ws.WsEvent
+import com.m57.hermescontrol.ui.chat.fakes.FakeChatMessageDao
 import com.m57.hermescontrol.voice.audio.CallAudioPlatform
 import com.m57.hermescontrol.voice.audio.CallAudioRoute
 import com.m57.hermescontrol.voice.audio.CallAudioRouter
@@ -201,6 +202,79 @@ class ChatVoiceLiveDelegateTest {
             assertEquals(VoiceLivePhase.LISTENING, delegate.uiState.value.phase)
             assertNull(delegate.uiState.value.activeToolStatus)
             delegate.endCall()
+        }
+
+    @Test
+    fun `direct GPT-Live turns survive hangup and cache reload without submitting another prompt`() =
+        runTest {
+            val transport = FakeVoiceLiveTransport()
+            val saved = mutableListOf<ChatMessage>()
+            val delegate =
+                buildDelegate(
+                    testScope = this,
+                    fetchStatus = { NetworkResult.Success(geminiAvailableStatus()) },
+                    transport = transport,
+                    submitPrompt = { _, _, _ -> error("A direct answer must not start a Hermes turn") },
+                )
+            delegate.startCall(VoiceLiveMode.GPT_LIVE) { saved += it.withLocalTranscriptAnchor(saved) }
+            advanceUntilIdle()
+            val events = checkNotNull(transport.handlers)
+            events.onTranscript(LiveTranscriptFragment(LiveSpeaker.USER, "Can y", 0, 10))
+            events.onTranscript(LiveTranscriptFragment(LiveSpeaker.USER, "ou hear me?", 10, 20))
+            events.onTranscript(LiveTranscriptFragment(LiveSpeaker.ASSISTANT, "Yes", 20, 30))
+            events.onTranscript(LiveTranscriptFragment(LiveSpeaker.ASSISTANT, " ", 30, 40))
+            events.onTranscript(LiveTranscriptFragment(LiveSpeaker.ASSISTANT, "I can.", 40, 50))
+            delegate.endCall()
+            events.onClosed("closed")
+            advanceUntilIdle()
+
+            assertEquals(listOf("Can you hear me?", "Yes I can."), saved.map { it.content })
+            assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), saved.map { it.role })
+            val repository = ChatPersistenceRepository(FakeChatMessageDao())
+            repository.persistMessages(saved, "chat")
+            val restored = mergeCachedTranscriptPage(repository.loadPage("chat", null, 50).messages, emptyList())
+            assertEquals(saved.map { it.id }, restored.map { it.id })
+            assertTrue(restored.all { it.isPermanentlyLocal() })
+            val repeated = ChatMessage(id = "rest-chat-1", role = MessageRole.USER, content = saved.first().content)
+            val merged = mergeTranscriptWithLive(listOf(repeated), restored)
+            assertEquals(saved.map { it.id } + repeated.id, merged.map { it.id })
+        }
+
+    @Test
+    fun `delegated requests and readbacks stay out of direct history and redial ignores old fragments`() =
+        runTest {
+            val transport = FakeVoiceLiveTransport()
+            val saved = mutableListOf<String>()
+            val submitted = mutableListOf<String>()
+            val delegate =
+                buildDelegate(
+                    testScope = this,
+                    fetchStatus = { NetworkResult.Success(geminiAvailableStatus()) },
+                    transport = transport,
+                    submitPrompt = { prompt, _, _ ->
+                        submitted += prompt
+                        VoiceLiveSubmitResult(accepted = true)
+                    },
+                )
+            delegate.startCall(VoiceLiveMode.GPT_LIVE) { saved += it.content }
+            advanceUntilIdle()
+            val first = checkNotNull(transport.handlers)
+            val request = LiveTranscriptFragment(LiveSpeaker.USER, "Check the time.", 10, 20)
+            first.onTranscript(request)
+            first.onDelegation("task", listOf(request))
+            first.onTranscript(LiveTranscriptFragment(LiveSpeaker.ASSISTANT, "Noon.", 30, 40, relayed = true))
+            first.onTranscript(LiveTranscriptFragment(LiveSpeaker.USER, "Thanks.", 50, 60))
+            first.onTranscript(LiveTranscriptFragment(LiveSpeaker.ASSISTANT, "Any time.", 70, 80))
+            first.onClosed("closed")
+            advanceUntilIdle()
+            delegate.startCall(VoiceLiveMode.GPT_LIVE) { saved += it.content }
+            advanceUntilIdle()
+            first.onTranscript(LiveTranscriptFragment(LiveSpeaker.USER, "Too late", 90, 100))
+            delegate.endCall()
+            advanceUntilIdle()
+
+            assertEquals(listOf("Check the time."), submitted)
+            assertEquals(listOf("Thanks.", "Any time."), saved)
         }
 
     @Test

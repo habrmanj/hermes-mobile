@@ -151,6 +151,11 @@ internal class TranscriptComparison(
         b: ChatMessage,
     ): Boolean {
         if (a.role != b.role) return false
+        if (a.messageProvenance == MessageProvenance.LOCAL_VOICE ||
+            b.messageProvenance == MessageProvenance.LOCAL_VOICE
+        ) {
+            return a.id == b.id
+        }
         // #1285: two proven row ids decide identity; a missing one is unproven, so fall through.
         if (a.serverRowId != null && b.serverRowId != null) return a.serverRowId == b.serverRowId
         // A live plugin card has no server row yet. Match the history echo by card identity,
@@ -917,7 +922,8 @@ private fun List<ChatMessage>.inTranscriptOrder(
 }
 
 internal fun ChatMessage.isPermanentlyLocal(): Boolean =
-    role == MessageRole.SYSTEM ||
+    messageProvenance == MessageProvenance.LOCAL_VOICE ||
+        role == MessageRole.SYSTEM ||
         (role == MessageRole.USER && (content.startsWith("/") || displayKind == DisplayKind.CLARIFY_RESPONSE)) ||
         (role == MessageRole.ASSISTANT && displayKind == DisplayKind.LOCAL_FEEDBACK)
 

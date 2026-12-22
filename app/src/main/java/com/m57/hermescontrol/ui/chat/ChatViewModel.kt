@@ -709,7 +709,27 @@ class ChatViewModel(
 
     fun refreshVoiceLiveStatus() = voiceLiveDelegate.refreshStatus()
 
-    fun startLiveCall(engineOverride: VoiceLiveMode? = null) = voiceLiveDelegate.startCall(engineOverride)
+    fun startLiveCall(engineOverride: VoiceLiveMode? = null) {
+        voiceLiveDelegate.startCall(engineOverride, beginLiveVoiceHistory())
+    }
+
+    /** A delayed transcript belongs only to the writable chat where this call started. */
+    internal fun beginLiveVoiceHistory(): (ChatMessage) -> Unit {
+        val opening = _uiState.value
+        val sessionId = opening.currentSessionId ?: return {}
+        val owner = AuthManager.currentDataScope() ?: return {}
+        if (opening.isReadOnlyTranscript) return {}
+        return { message ->
+            viewModelScope.launch {
+                val current = _uiState.value
+                if (!current.isReadOnlyTranscript && current.currentSessionId == sessionId &&
+                    AuthManager.currentDataScope() == owner
+                ) {
+                    appendLocalTranscriptEvent(message)
+                }
+            }
+        }
+    }
 
     fun endLiveCall() = voiceLiveDelegate.endCall("user_hangup")
 
@@ -725,6 +745,7 @@ class ChatViewModel(
         val out = ArrayDeque<VoiceLiveHistoryMessage>()
         var budget = 6_000
         for (msg in _uiState.value.messages.asReversed()) {
+            if (msg.messageProvenance == MessageProvenance.LOCAL_VOICE) continue
             val role =
                 when (msg.role) {
                     MessageRole.USER -> "user"
