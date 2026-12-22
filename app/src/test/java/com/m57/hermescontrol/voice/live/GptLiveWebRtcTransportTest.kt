@@ -134,6 +134,8 @@ class GptLiveWebRtcTransportTest {
             transport.close()
             transport.close()
             waitUntil { releases.size == 1 && handlers.closed.isNotEmpty() }
+            assertEquals(listOf("close_requested" to null), handlers.closed.toList())
+            assertEquals(1, peer.closeThreads.size)
             assertEquals(1, releases.size)
             assertEquals(openingScope, releases.first().first)
             assertEquals("gpt-live", releases.first().second)
@@ -142,49 +144,128 @@ class GptLiveWebRtcTransportTest {
         }
 
     @Test
-    fun `unexpected peer disconnect triggers once-only release and onClosed`() =
+    fun `hangup acknowledgement disposes the peer off the WebRTC callback thread`() =
         runBlocking {
-            val releaseCount = AtomicInteger(0)
-            val peer = FakeWebRtcPeerBridge(offerSdp = "v=0\r\n", completeIceImmediately = true)
-            val handlers = RecordingHandlers()
-            val transport =
-                GptLiveWebRtcTransport(
-                    scope = openingScope,
-                    createSession = { _, _ ->
-                        NetworkResult.Success(
-                            VoiceLiveSessionResponse(
-                                ok = true,
-                                engine = "gpt-live",
-                                session = VoiceLiveWebRtcSession(id = "sess-drop"),
-                                transport = VoiceLiveTransportDescription(type = "answer", sdp = "v=0\r\n"),
-                                protocol = "live",
-                                releaseId = "rel-drop-1",
-                            ),
-                        )
-                    },
-                    releaseSession = { _, _, _ ->
-                        releaseCount.incrementAndGet()
-                        NetworkResult.Success(
-                            VoiceLiveReleaseResponse(ok = true, outcome = VoiceLiveReleaseOutcome.CONFIRMED),
-                        )
-                    },
-                    peerFactory = { peer },
-                    handlers = handlers,
-                    coroutineScope = scope,
-                    iceGatherTimeoutMs = 50L,
-                    closeTimeoutMs = 50L,
-                )
+            val call = TestCall()
+            call.connect()
+            call.transport.close()
+            call.peer.emitServerEvent("""{"type":"session.closed","reason":"normal","usage":{"seconds":7}}""")
+            call.peer.emitChannelClosed()
+            call.peer.emitDisconnected()
 
+            call.assertClosedOnce("normal", 7L)
+        }
+
+    @Test
+    fun `channel close during hangup disposes off the callback thread even with a late acknowledgement`() =
+        runBlocking {
+            val call = TestCall()
+            call.connect()
+            call.transport.close()
+            call.peer.emitChannelClosed()
+            call.peer.emitServerEvent("""{"type":"session.closed","reason":"normal"}""")
+
+            call.assertClosedOnce("connection_lost")
+        }
+
+    @Test
+    fun `unexpected peer disconnect triggers once-only release and onClosed off the callback thread`() =
+        runBlocking {
+            val call = TestCall()
+            call.connect()
+            call.peer.emitDisconnected()
+            call.peer.emitDisconnected()
+            call.transport.close()
+
+            call.assertClosedOnce("connection_lost")
+        }
+
+    @Test
+    fun `immediate timeout racing the close acknowledgement releases and closes once`() =
+        runBlocking {
+            val call = TestCall(closeTimeoutMs = 0L)
+            call.connect()
+            call.transport.close()
+            call.peer.emitServerEvent("""{"type":"session.closed","reason":"close_requested"}""")
+            call.peer.emitDisconnected()
+
+            call.assertClosedOnce("close_requested")
+        }
+
+    @Test
+    fun `hangup while creating a session closes once and releases the late session id`() =
+        runBlocking {
+            lateinit var call: TestCall
+            call = TestCall { call.transport.close() }
+            call.transport.start(emptyList())
+
+            call.assertClosedOnce("close_requested")
+        }
+
+    @Test
+    fun `cancelling the call scope while waiting for acknowledgement still disposes the peer`() =
+        runBlocking {
+            val call = TestCall()
+            call.connect()
+            call.transport.close()
+            scope.cancel()
+            waitUntil { call.peer.closeThreads.isNotEmpty() }
+            call.peer.emitDisconnected()
+
+            assertEquals(1, call.peer.closeThreads.size)
+        }
+
+    private inner class TestCall(
+        closeTimeoutMs: Long = GptLiveWebRtcTransport.CLOSE_TIMEOUT_MS,
+        beforeAnswer: () -> Unit = {},
+    ) {
+        val peer = FakeWebRtcPeerBridge(offerSdp = "v=0\r\n", completeIceImmediately = true)
+        private val handlers = RecordingHandlers()
+        private val releaseCount = AtomicInteger()
+        val transport =
+            GptLiveWebRtcTransport(
+                scope = openingScope,
+                createSession = { _, _ ->
+                    beforeAnswer()
+                    NetworkResult.Success(
+                        VoiceLiveSessionResponse(
+                            ok = true,
+                            engine = "gpt-live",
+                            session = VoiceLiveWebRtcSession(id = "sess-drop"),
+                            transport = VoiceLiveTransportDescription(type = "answer", sdp = "v=0\r\n"),
+                            protocol = "live",
+                            releaseId = "rel-drop-1",
+                        ),
+                    )
+                },
+                releaseSession = { _, _, _ ->
+                    releaseCount.incrementAndGet()
+                    NetworkResult.Success(
+                        VoiceLiveReleaseResponse(ok = true, outcome = VoiceLiveReleaseOutcome.CONFIRMED),
+                    )
+                },
+                peerFactory = { peer },
+                handlers = handlers,
+                coroutineScope = scope,
+                closeTimeoutMs = closeTimeoutMs,
+            )
+
+        suspend fun connect() {
             transport.start(emptyList())
             peer.openDataChannel()
-            peer.emitDisconnected()
-            peer.emitDisconnected()
-            transport.close()
-
-            waitUntil { releaseCount.get() == 1 && handlers.closed.isNotEmpty() }
-            assertEquals(1, releaseCount.get())
-            assertEquals("connection_lost", handlers.closed.first().first)
         }
+
+        fun assertClosedOnce(
+            reason: String,
+            usage: Long? = null,
+        ) {
+            waitUntil { releaseCount.get() > 0 && handlers.closed.isNotEmpty() }
+            assertEquals(1, releaseCount.get())
+            assertEquals(listOf(reason to usage), handlers.closed.toList())
+            assertEquals(1, peer.closeThreads.size)
+            assertTrue("Disposed on the WebRTC callback thread", peer.closeThreads.single() !== Thread.currentThread())
+        }
+    }
 
     private fun waitUntil(
         timeoutMs: Long = 3_000L,
@@ -203,6 +284,7 @@ class GptLiveWebRtcTransportTest {
         private val completeIceImmediately: Boolean,
     ) : WebRtcPeerBridge {
         private var listener: WebRtcPeerListener? = null
+        val closeThreads = CopyOnWriteArrayList<Thread>()
         val sentMessages = CopyOnWriteArrayList<String>()
 
         @Volatile
@@ -245,6 +327,7 @@ class GptLiveWebRtcTransportTest {
 
         override fun close() {
             isDataChannelOpen = false
+            closeThreads += Thread.currentThread()
         }
 
         fun openDataChannel() {
@@ -254,6 +337,11 @@ class GptLiveWebRtcTransportTest {
 
         fun emitServerEvent(raw: String) {
             listener?.onDataChannelMessage(raw)
+        }
+
+        fun emitChannelClosed() {
+            isDataChannelOpen = false
+            listener?.onDataChannelClosed()
         }
 
         fun emitDisconnected() {
