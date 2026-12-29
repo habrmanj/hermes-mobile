@@ -4,6 +4,7 @@ import com.m57.hermescontrol.data.local.ChatMessageEntity
 import com.m57.hermescontrol.data.local.toEntity
 import com.m57.hermescontrol.data.local.toUiModel
 import com.m57.hermescontrol.ui.chat.fakes.FakeChatMessageDao
+import com.m57.hermescontrol.ui.chat.fakes.TEST_OWNER
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -19,7 +20,7 @@ class ChatLocalPlacementTest {
     fun explicitPlacementRoundTripsWithoutAcquiringDeliveryIdentity() {
         val pending = ChatMessage(id = "pending", role = MessageRole.USER, content = "Pending")
         val placed = command.withLocalTranscriptAnchor(listOf(earlier, pending))
-        val restored = placed.toEntity("s").toUiModel()
+        val restored = placed.toEntity("s", TEST_OWNER.persistentKey()).toUiModel()
         assertEquals(10L, restored.localAnchorOrder)
         assertEquals(pending.id, restored.localPredecessorId)
         assertNull(restored.canonicalRestId)
@@ -30,7 +31,7 @@ class ChatLocalPlacementTest {
     fun explicitAnchorSurvivesNewerHistoryAndRepeatedPayloadUpdates() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
             repository.persistMessages(listOf(earlier, later), "s")
             val placed = command.withLocalTranscriptAnchor(listOf(earlier))
             repository.persistMessage(placed, "s")
@@ -47,7 +48,7 @@ class ChatLocalPlacementTest {
     fun pendingPredecessorStaysBeforeCommandUntilItsOwnIdentityIsConfirmed() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
             val pending =
                 ChatMessage(
                     id = "pending",
@@ -89,7 +90,7 @@ class ChatLocalPlacementTest {
         val expected = observed.map { it.id }
 
         assertEquals(pending.id, placed.localPredecessorId)
-        assertEquals(pending.id, placed.toEntity("s").toUiModel().localPredecessorId)
+        assertEquals(pending.id, placed.toEntity("s", TEST_OWNER.persistentKey()).toUiModel().localPredecessorId)
         val merged = mergeTranscriptWithLive(listOf(confirmedUser), observed)
         assertEquals(expected, merged.map { it.id })
         assertEquals(confirmedUser.id, merged.last().canonicalRestId)
@@ -111,7 +112,7 @@ class ChatLocalPlacementTest {
     fun confirmedPredecessorOutsideCachePageStillPositionsCommand() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
             val pending = ChatMessage(id = "pending", role = MessageRole.USER, content = "Pending")
             repository.persistMessages(listOf(earlier, pending), "s")
             repository.persistMessage(command.withLocalTranscriptAnchor(listOf(earlier, pending)), "s")
@@ -128,7 +129,7 @@ class ChatLocalPlacementTest {
     fun multipleIdenticalCommandsAndFeedbackRetainDistinctOccurrences() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
             val feedback =
                 ChatMessage(
                     id = "feedback",
@@ -149,7 +150,7 @@ class ChatLocalPlacementTest {
     fun refreshedCommandAdoptsResolvedPredecessorPlacementWithoutLaterStaleRegression() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
             val pending = ChatMessage(id = "pending", role = MessageRole.USER, content = "Pending")
             repository.persistMessages(listOf(earlier, pending), "s")
             repository.persistMessage(command.withLocalTranscriptAnchor(listOf(earlier, pending)), "s")
@@ -171,8 +172,17 @@ class ChatLocalPlacementTest {
     fun legacyCommandRemainsVisibleBeforeHydratedWindowWithoutInventedChronology() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
-            dao.addMessageDirect(ChatMessageEntity("legacy", "s", "USER", "/model old", timestamp = 0L))
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
+            dao.addMessageDirect(
+                ChatMessageEntity(
+                    "legacy",
+                    "s",
+                    "USER",
+                    "/model old",
+                    timestamp = 0L,
+                    scopeKey = TEST_OWNER.persistentKey(),
+                ),
+            )
             repository.persistMessages(listOf(earlier, later), "s")
             val restored = mergeCachedTranscriptPage(repository.loadPage("s", null, 150).messages, emptyList())
             assertEquals(listOf("legacy", earlier.id, later.id), restored.map { it.id })
@@ -189,11 +199,20 @@ class ChatLocalPlacementTest {
     fun migratedNullPlacementUsesTimestampInsideCanonicalWindow() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
             val first = earlier.copy(timestamp = 100L)
             val second = later.copy(timestamp = 300L)
             val last = later.copy(id = "rest-s-12", timestamp = 500L)
-            dao.addMessageDirect(ChatMessageEntity("legacy-middle", "s", "USER", "/model old", timestamp = 250L))
+            dao.addMessageDirect(
+                ChatMessageEntity(
+                    "legacy-middle",
+                    "s",
+                    "USER",
+                    "/model old",
+                    timestamp = 250L,
+                    scopeKey = TEST_OWNER.persistentKey(),
+                ),
+            )
             repository.persistMessages(listOf(first, second, last), "s")
             val cached = repository.loadPage("s", null, 150).messages
             val legacy = cached.single { it.id == "legacy-middle" }
@@ -209,7 +228,7 @@ class ChatLocalPlacementTest {
     fun explicitAnchorBeatsContradictoryTimestampsAfterColdRestoreAndRestResume() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
             repository.persistMessages(listOf(earlier, later), "s")
             repository.persistMessage(command.copy(localAnchorOrder = 10L, timestamp = Long.MAX_VALUE), "s")
             val cached = repository.loadPage("s", null, 150).messages
@@ -224,7 +243,7 @@ class ChatLocalPlacementTest {
     fun resolvedPendingPredecessorBeatsContradictoryTimestamps() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
             val pending = ChatMessage(id = "pending", role = MessageRole.USER, content = "Pending", timestamp = 1L)
             repository.persistMessages(listOf(earlier, pending), "s")
             repository.persistMessage(
@@ -248,7 +267,7 @@ class ChatLocalPlacementTest {
     fun sessionWithoutPredecessorAndOlderPageArrivalDoNotMoveCommandToTail() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
             repository.persistMessage(command.withLocalTranscriptAnchor(emptyList()), "s")
             repository.persistMessages(listOf(later, earlier), "s")
             val rows = repository.loadPage("s", null, 150).messages
@@ -266,7 +285,7 @@ class ChatLocalPlacementTest {
     fun foreignSessionPredecessorCannotProvidePlacementEvidence() =
         runTest {
             val dao = FakeChatMessageDao()
-            val repository = ChatPersistenceRepository(dao)
+            val repository = ChatPersistenceRepository(TEST_OWNER, dao)
             repository.persistMessage(earlier.copy(id = "foreign", restId = "rest-other-100"), "other")
             repository.persistMessages(listOf(earlier, later), "s")
             repository.persistMessage(command.copy(localAnchorOrder = 10L, localPredecessorId = "foreign"), "s")

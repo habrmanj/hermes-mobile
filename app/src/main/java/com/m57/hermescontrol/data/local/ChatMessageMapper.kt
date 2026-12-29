@@ -49,8 +49,12 @@ fun ChatMessageEntity.toUiModel(): ChatMessage =
                 ?: MessageProvenance.UNKNOWN,
     ).normalizedGatewayNotice()
 
-fun ChatMessage.toEntity(sessionId: String): ChatMessageEntity =
+fun ChatMessage.toEntity(
+    sessionId: String,
+    scopeKey: String,
+): ChatMessageEntity =
     ChatMessageEntity(
+        scopeKey = scopeKey,
         id = id,
         sessionId = sessionId,
         role = role.name,

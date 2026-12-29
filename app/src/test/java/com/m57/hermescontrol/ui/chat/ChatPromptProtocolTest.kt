@@ -56,7 +56,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 respondToServerRequest = { id, result ->
                     responseId = id
                     response = result
@@ -111,7 +111,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
                 respondToServerRequest = { id, _ -> respondedServerRequestId = id },
             )
@@ -161,7 +161,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { msg, _ -> persisted.add(msg) },
+                persistMessage = { msg, _, _ -> persisted.add(msg) },
                 wsClient = mockWsClient,
                 markClarifySettled = { settled.addAll(it) },
             )
@@ -214,7 +214,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
                 markClarifySettled = { settled.addAll(it) },
             )
@@ -252,7 +252,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
                 markClarifySettled = { settled.addAll(it) },
             )
@@ -295,7 +295,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
             )
 
@@ -338,7 +338,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { msg, _ -> persisted.add(msg) },
+                persistMessage = { msg, _, _ -> persisted.add(msg) },
                 wsClient = mockWsClient,
             )
 
@@ -382,7 +382,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { msg, _ -> persisted.add(msg) },
+                persistMessage = { msg, _, _ -> persisted.add(msg) },
                 wsClient = mockWsClient,
             )
 
@@ -420,7 +420,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { msg, _ -> persisted.add(msg) },
+                persistMessage = { msg, _, _ -> persisted.add(msg) },
                 wsClient = mockWsClient,
             )
 
@@ -468,7 +468,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
             )
 
@@ -716,7 +716,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
             )
 
@@ -781,7 +781,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
             )
 
@@ -831,7 +831,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
                 currentDataScope = { scopeState },
             )
@@ -886,7 +886,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
             )
 
@@ -930,7 +930,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
             )
 
@@ -992,7 +992,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> persisted = true },
+                persistMessage = { _, _, _ -> persisted = true },
                 wsClient = mockWsClient,
             )
 
@@ -1041,7 +1041,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
                 currentDataScope = { scopeState },
             )
@@ -1087,7 +1087,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> persisted = true },
+                persistMessage = { _, _, _ -> persisted = true },
                 wsClient = mockWsClient,
             )
 
@@ -1143,7 +1143,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
             )
 
@@ -1191,7 +1191,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = canceledScope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
             )
 
@@ -1208,7 +1208,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = activeScope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> },
+                persistMessage = { _, _, _ -> },
                 wsClient = mockWsClient,
             )
 
@@ -1254,7 +1254,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> persisted = true },
+                persistMessage = { _, _, _ -> persisted = true },
                 wsClient = mockWsClient,
             )
 
@@ -1318,7 +1318,7 @@ class ChatPromptProtocolTest {
                 uiState = uiState,
                 scope = scope,
                 ioDispatcher = dispatcher,
-                persistMessage = { _, _ -> persisted = true },
+                persistMessage = { _, _, _ -> persisted = true },
                 wsClient = mockWsClient,
             )
 

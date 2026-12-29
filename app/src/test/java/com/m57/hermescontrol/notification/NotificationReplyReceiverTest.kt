@@ -98,7 +98,7 @@ class NotificationReplyReceiverTest {
         coEvery { mockDao.upsert(any<ChatMessageEntity>()) } answers {
             upsertCallCount++
         }
-        coEvery { mockDao.sessionExists(any<String>()) } returns true
+        coEvery { mockDao.sessionExists(owner.persistentKey(), any<String>()) } returns true
         mockDb = mockk(relaxed = true)
         every { mockDb.chatMessageDao() } returns mockDao
         HermesDatabase.setForTest(mockDb)
@@ -229,7 +229,7 @@ class NotificationReplyReceiverTest {
         givenValidReply("unknown-session", "Hello")
 
         // Mock sessionExists to return false
-        coEvery { mockDao.sessionExists("unknown-session") } returns false
+        coEvery { mockDao.sessionExists(owner.persistentKey(), "unknown-session") } returns false
 
         receiver.onReceive(mockContext, mockIntent)
         Thread.sleep(500)

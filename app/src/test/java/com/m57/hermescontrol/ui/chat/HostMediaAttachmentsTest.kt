@@ -4,6 +4,7 @@ import com.m57.hermescontrol.data.local.toEntity
 import com.m57.hermescontrol.data.local.toUiModel
 import com.m57.hermescontrol.data.model.Attachment
 import com.m57.hermescontrol.data.model.AttachmentSource
+import com.m57.hermescontrol.ui.chat.fakes.TEST_OWNER
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -94,7 +95,7 @@ class HostMediaAttachmentsTest {
     @Test
     fun roomRoundTripKeepsDirectiveAndReDerives() {
         val live = derive(ChatMessage(id = "m1", role = MessageRole.ASSISTANT, content = raw))
-        val entity = live.toEntity("s")
+        val entity = live.toEntity("s", TEST_OWNER.persistentKey())
 
         // Room keeps the raw directive (#1696): it is the only durable
         // reference to the file, so a cache paint can always re-derive.

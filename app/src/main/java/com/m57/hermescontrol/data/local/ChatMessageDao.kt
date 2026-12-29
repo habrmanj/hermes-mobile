@@ -9,33 +9,44 @@ import com.m57.hermescontrol.ui.chat.isPermanentlyLocal
 
 @Dao
 interface ChatMessageDao {
-    @Query("SELECT EXISTS(SELECT 1 FROM chat_messages WHERE session_id = :sessionId)")
-    suspend fun sessionExists(sessionId: String): Boolean
+    @Query("SELECT 1")
+    suspend fun verifyOpen(): Int
+
+    @Query("SELECT EXISTS(SELECT 1 FROM chat_messages WHERE scope_key = :scopeKey AND session_id = :sessionId)")
+    suspend fun sessionExists(
+        scopeKey: String,
+        sessionId: String,
+    ): Boolean
 
     @Query(
-        "SELECT * FROM chat_messages WHERE session_id = :sessionId " +
+        "SELECT * FROM chat_messages WHERE scope_key = :scopeKey AND session_id = :sessionId " +
             "AND message_provenance != 'COMPRESSED_ALIAS' " +
             "ORDER BY sort_group, sort_order, id",
     )
-    suspend fun getMessagesForSession(sessionId: String): List<ChatMessageEntity>
+    suspend fun getMessagesForSession(
+        scopeKey: String,
+        sessionId: String,
+    ): List<ChatMessageEntity>
 
     @Query(
-        "SELECT * FROM chat_messages WHERE session_id = :sessionId " +
+        "SELECT * FROM chat_messages WHERE scope_key = :scopeKey AND session_id = :sessionId " +
             "AND message_provenance != 'COMPRESSED_ALIAS' " +
             "ORDER BY sort_group DESC, sort_order DESC, id DESC LIMIT :limit",
     )
     suspend fun getLatestMessagePage(
+        scopeKey: String,
         sessionId: String,
         limit: Int,
     ): List<ChatMessageEntity>
 
     @Query(
-        "SELECT * FROM chat_messages WHERE session_id = :sessionId " +
+        "SELECT * FROM chat_messages WHERE scope_key = :scopeKey AND session_id = :sessionId " +
             "AND message_provenance != 'COMPRESSED_ALIAS' " +
             "AND (sort_group, sort_order, id) < (:beforeGroup, :beforeOrder, :beforeId) " +
             "ORDER BY sort_group DESC, sort_order DESC, id DESC LIMIT :limit",
     )
     suspend fun getMessagePage(
+        scopeKey: String,
         sessionId: String,
         beforeGroup: Int,
         beforeOrder: Long,
@@ -43,15 +54,25 @@ interface ChatMessageDao {
         limit: Int,
     ): List<ChatMessageEntity>
 
-    @Query("SELECT * FROM chat_messages WHERE id = :id")
-    suspend fun getMessage(id: String): ChatMessageEntity?
+    @Query("SELECT * FROM chat_messages WHERE scope_key = :scopeKey AND session_id = :sessionId AND id = :id")
+    suspend fun getMessage(
+        scopeKey: String,
+        sessionId: String,
+        id: String,
+    ): ChatMessageEntity?
 
     // Physical insertion sequence includes confirmed aliases, so confirmation cannot reuse a local cursor key.
     @Query("SELECT COALESCE(MAX(rowid), 0) + 1 FROM chat_messages")
     suspend fun nextLocalOrder(): Long
 
-    @Query("SELECT MAX(sort_order) FROM chat_messages WHERE session_id = :sessionId AND sort_group = 0")
-    suspend fun latestCanonicalOrder(sessionId: String): Long?
+    @Query(
+        "SELECT MAX(sort_order) FROM chat_messages WHERE scope_key = :scopeKey " +
+            "AND session_id = :sessionId AND sort_group = 0",
+    )
+    suspend fun latestCanonicalOrder(
+        scopeKey: String,
+        sessionId: String,
+    ): Long?
 
     @Insert
     suspend fun insertMessage(message: ChatMessageEntity)
@@ -62,7 +83,7 @@ interface ChatMessageDao {
     // Allocate once, in the same transaction as the write. Content/clock updates never move a local row.
     @Transaction
     suspend fun upsert(message: ChatMessageEntity) {
-        val existing = getMessage(message.id)
+        val existing = getMessage(message.scopeKey, message.sessionId, message.id)
         val restId = message.restId ?: existing?.restId
         val canonicalOrder =
             if (message.isSessionStartMarker()) {
@@ -75,7 +96,7 @@ interface ChatMessageDao {
             if (existing != null) {
                 existing.localAnchorOrder ?: message.localAnchorOrder
             } else if (canonicalOrder == null && message.toUiModel().isPermanentlyLocal()) {
-                message.localAnchorOrder ?: latestCanonicalOrder(message.sessionId) ?: -1L
+                message.localAnchorOrder ?: latestCanonicalOrder(message.scopeKey, message.sessionId) ?: -1L
             } else {
                 message.localAnchorOrder
             }
@@ -113,15 +134,19 @@ interface ChatMessageDao {
     // History confirms identity, but must not overwrite a newer WS-owned payload.
     @Transaction
     suspend fun confirmIdentity(message: ChatMessageEntity) {
-        val existing = getMessage(message.id)
+        val existing = getMessage(message.scopeKey, message.sessionId, message.id)
         upsert(
             existing?.copy(restId = message.restId, completionId = existing.completionId ?: message.completionId)
                 ?: message,
         )
     }
 
-    @Query("DELETE FROM chat_messages WHERE session_id = :sessionId AND id IN (:ids)")
+    @Query(
+        "DELETE FROM chat_messages WHERE scope_key = :scopeKey " +
+            "AND session_id = :sessionId AND id IN (:ids)",
+    )
     suspend fun deleteCanonicalIds(
+        scopeKey: String,
         sessionId: String,
         ids: List<String>,
     )
@@ -129,16 +154,18 @@ interface ChatMessageDao {
     /** Replace only exact server-keyed rows. UUID/local rows are user data, even when aliased. */
     @Transaction
     suspend fun replaceCanonicalHistory(
+        scopeKey: String,
         sessionId: String,
         replacements: List<ChatMessageEntity>,
     ): List<ChatMessageEntity> {
-        val existing = getMessagesForSession(sessionId)
+        require(replacements.all { it.scopeKey == scopeKey && it.sessionId == sessionId })
+        val existing = getMessagesForSession(scopeKey, sessionId)
         val retained = existing.filter { canonicalMessageOrder(it.id, sessionId) == null }
         val canonicalIds =
             existing.mapNotNull {
                 it.id.takeIf { id -> canonicalMessageOrder(id, sessionId) != null }
             }
-        if (canonicalIds.isNotEmpty()) deleteCanonicalIds(sessionId, canonicalIds)
+        if (canonicalIds.isNotEmpty()) deleteCanonicalIds(scopeKey, sessionId, canonicalIds)
         upsertAll(replacements)
         val tail = replacements.mapNotNull { canonicalMessageOrder(it.id, sessionId) }.maxOrNull() ?: -1L
         retained.forEach { row ->
@@ -162,12 +189,22 @@ interface ChatMessageDao {
                 }
             }
         }
-        return getMessagesForSession(sessionId).filter { canonicalMessageOrder(it.id, sessionId) == null }
+        return getMessagesForSession(scopeKey, sessionId).filter { canonicalMessageOrder(it.id, sessionId) == null }
     }
 
-    @Query("DELETE FROM chat_messages WHERE session_id = :sessionId")
-    suspend fun deleteMessagesForSession(sessionId: String)
+    @Query("DELETE FROM chat_messages WHERE scope_key = :scopeKey AND session_id = :sessionId")
+    suspend fun deleteMessagesForSession(
+        scopeKey: String,
+        sessionId: String,
+    )
 
-    @Query("DELETE FROM chat_messages WHERE id = :id AND rest_id IS NULL")
-    suspend fun deleteUnconfirmedMessage(id: String)
+    @Query(
+        "DELETE FROM chat_messages WHERE scope_key = :scopeKey " +
+            "AND session_id = :sessionId AND id = :id AND rest_id IS NULL",
+    )
+    suspend fun deleteUnconfirmedMessage(
+        scopeKey: String,
+        sessionId: String,
+        id: String,
+    )
 }

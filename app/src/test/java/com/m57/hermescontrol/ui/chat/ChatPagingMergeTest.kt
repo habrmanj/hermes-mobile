@@ -3,6 +3,7 @@ package com.m57.hermescontrol.ui.chat
 import com.m57.hermescontrol.data.model.Attachment
 import com.m57.hermescontrol.data.model.SessionMessage
 import com.m57.hermescontrol.ui.chat.fakes.FakeChatMessageDao
+import com.m57.hermescontrol.ui.chat.fakes.TEST_OWNER
 import com.m57.hermescontrol.ui.chat.fullbleed.fullBleedItemKeys
 import com.m57.hermescontrol.ui.chat.fullbleed.groupIntoTurns
 import kotlinx.coroutines.test.runTest
@@ -502,7 +503,7 @@ class ChatPagingMergeTest {
             val answer = assistantRow(200)
             for (answerFirst in listOf(false, true)) {
                 val dao = FakeChatMessageDao()
-                val repository = ChatPersistenceRepository(dao)
+                val repository = ChatPersistenceRepository(TEST_OWNER, dao)
                 var current = emptyList<ChatMessage>()
                 val pages = if (answerFirst) listOf(answer, reasoning) else listOf(reasoning, answer)
                 pages.forEach { row ->

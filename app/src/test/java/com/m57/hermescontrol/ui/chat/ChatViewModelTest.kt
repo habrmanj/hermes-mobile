@@ -49,6 +49,7 @@ import com.m57.hermescontrol.data.ws.contract.SubagentSteerResult
 import com.m57.hermescontrol.notification.TurnCorrelationTracker
 import com.m57.hermescontrol.ui.chat.fakes.FakeChatPersistenceRepository
 import com.m57.hermescontrol.ui.chat.fakes.FakeSlashUsageStore
+import com.m57.hermescontrol.ui.chat.fakes.TEST_OWNER
 import io.mockk.*
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -825,7 +826,7 @@ class ChatViewModelTest {
         startCleanup: Boolean = false,
         historyDispatcher: kotlinx.coroutines.CoroutineDispatcher = testDispatcher,
         sendStore: ChatSendStore = ChatSendStore(),
-        repository: ChatPersistenceRepository = fakeRepo,
+        repository: ChatPersistenceRepository.Factory = fakeRepo,
     ): ChatViewModel =
         // All injected dispatchers share the test scheduler so RPC ordering is deterministic.
         ChatViewModel(
@@ -851,7 +852,7 @@ class ChatViewModelTest {
         startCleanup: Boolean = false,
         historyDispatcher: kotlinx.coroutines.CoroutineDispatcher = testDispatcher,
         sendStore: ChatSendStore = ChatSendStore(),
-        repository: ChatPersistenceRepository = fakeRepo,
+        repository: ChatPersistenceRepository.Factory = fakeRepo,
     ): Pair<ChatViewModel, String> {
         val viewModel = createViewModel(startCleanup, historyDispatcher, sendStore, repository)
         advanceUntilIdle()
@@ -1100,7 +1101,7 @@ class ChatViewModelTest {
             )
             assertTrue(
                 fakeRepo.dao
-                    .getMessagesForSession("stored-session")
+                    .getMessagesForSession(TEST_OWNER.persistentKey(), "stored-session")
                     .none { it.content == "Retained partial answer" },
             )
         }
@@ -1175,13 +1176,64 @@ class ChatViewModelTest {
     // ── Slash command tests ──────────────────────────────────────────────────
 
     @Test
+    fun identicalSessionDoesNotExposeCachedOrLateMessagesAfterProfileSwitch() =
+        runTest(testDispatcher) {
+            every { AuthManager.currentDataScope() } returns TEST_OWNER
+            val gate = CompletableDeferred<Unit>()
+            var blocked = false
+            val factory =
+                ChatPersistenceRepository.Factory { owner ->
+                    ChatPersistenceRepository(requireNotNull(owner)) {
+                        if (blocked && owner == TEST_OWNER) gate.await()
+                        fakeRepo.dao
+                    }
+                }
+            val (vm, id) = createViewModelWithSession(repository = factory)
+            fakeRepo.persistMessages(
+                listOf(
+                    ChatMessage(role = MessageRole.USER, content = "Question"),
+                    ChatMessage(role = MessageRole.ASSISTANT, content = "Reply"),
+                ),
+                id,
+            )
+            blocked = true
+            vm.sendMessage("/clear")
+            runCurrent()
+            val second = TEST_OWNER.copy(activeProfileId = "second")
+            every { AuthManager.currentDataScope() } returns second
+            mockSwitchFlow.emit("second")
+            advanceUntilIdle()
+            assertNull(vm.uiState.value.currentSessionId)
+            vm.switchSession(id)
+            advanceUntilIdle()
+            gate.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(id, vm.uiState.value.currentSessionId)
+            assertTrue(factory.forScope(second)!!.loadMessages(id).isEmpty())
+            assertFalse(
+                vm.uiState.value.messages
+                    .any { it.content in setOf("Question", "Reply", "/clear") },
+            )
+
+            every { AuthManager.currentDataScope() } returns TEST_OWNER.copy(inMemoryAuthGeneration = 2)
+            mockSwitchFlow.emit("main")
+            advanceUntilIdle()
+            vm.switchSession(id)
+            advanceUntilIdle()
+            val restored =
+                vm.uiState.value.messages
+                    .map { it.content }
+            assertTrue(restored.toString(), restored.containsAll(listOf("Question", "Reply", "/clear")))
+        }
+
+    @Test
     fun blockedCommand_feedbackCannotPersistAheadOfVisibleCommand() =
         runTest(testDispatcher) {
             val commandEntered = CompletableDeferred<Unit>()
             val releaseCommand = CompletableDeferred<Unit>()
             var gateNextWrite = false
-            val repository =
-                ChatPersistenceRepository {
+            val gated =
+                ChatPersistenceRepository(TEST_OWNER) {
                     if (gateNextWrite) {
                         gateNextWrite = false
                         commandEntered.complete(Unit)
@@ -1189,6 +1241,7 @@ class ChatViewModelTest {
                     }
                     fakeRepo.dao
                 }
+            val repository = ChatPersistenceRepository.Factory { gated }
             val (viewModel, sessionId) = createViewModelWithSession(repository = repository)
             val baselineCount = fakeRepo.dao.count()
             gateNextWrite = true
@@ -1207,10 +1260,10 @@ class ChatViewModelTest {
 
             releaseCommand.complete(Unit)
             advanceUntilIdle()
-            val rows = fakeRepo.dao.getMessagesForSession(sessionId)
+            val rows = fakeRepo.dao.getMessagesForSession(TEST_OWNER.persistentKey(), sessionId)
             assertEquals(baselineCount + 2, rows.size)
             assertEquals(visible.map { it.id }, rows.takeLast(2).map { it.id })
-            val restored = repository.loadMessages(sessionId)
+            val restored = gated.loadMessages(sessionId)
             assertEquals(visible.map { it.id }, restored.takeLast(2).map { it.id })
             assertEquals(visible.map { it.content }, restored.takeLast(2).map { it.content })
         }
@@ -3256,7 +3309,7 @@ class ChatViewModelTest {
             assertEquals(persistedBeforeSend, fakeRepo.dao.count())
             assertFalse(
                 fakeRepo.dao
-                    .getMessagesForSession("session-123")
+                    .getMessagesForSession(TEST_OWNER.persistentKey(), "session-123")
                     .any { it.content == "Inspect changing file" },
             )
             assertEquals(1, viewModel.uiState.value.pendingAttachments.size)
@@ -6764,6 +6817,7 @@ class ChatViewModelTest {
             // Seed the Room cache for the target session.
             fakeRepo.dao.addMessageDirect(
                 com.m57.hermescontrol.data.local.ChatMessageEntity(
+                    scopeKey = TEST_OWNER.persistentKey(),
                     id = "cached-1",
                     sessionId = "session-456",
                     role = "user",
@@ -8074,7 +8128,10 @@ class ChatViewModelTest {
                 messageProvenance = MessageProvenance.LOCAL_PENDING,
             )
         listOf(noReceipt, accepted).forEach { fakeRepo.persistMessage(it, session) }
-        val persisted = listOf(noReceipt, accepted).map { checkNotNull(fakeRepo.dao.getMessage(it.id)) }
+        val persisted =
+            listOf(noReceipt, accepted).map {
+                checkNotNull(fakeRepo.dao.getMessage(TEST_OWNER.persistentKey(), session, it.id))
+            }
         assertTrue(persisted.all { it.restId == null && it.localAnchorOrder == null && it.localPredecessorId == null })
         assertTrue(persisted.all { it.messageProvenance == MessageProvenance.LOCAL_PENDING.name })
         val scope =
@@ -8381,7 +8438,7 @@ class ChatViewModelTest {
         assertEquals(
             "Queued prompts must retain durable pending provenance",
             MessageProvenance.LOCAL_PENDING.name,
-            fakeRepo.dao.getMessage(queued.id)?.messageProvenance,
+            fakeRepo.dao.getMessage(TEST_OWNER.persistentKey(), sessionId, queued.id)?.messageProvenance,
         )
 
         val api = ApiClient.hermesApi
@@ -8664,6 +8721,7 @@ class ChatViewModelTest {
             // Simulate a migrated row: bypass today's anchor allocation in upsert().
             fakeRepo.dao.addMessageDirect(
                 com.m57.hermescontrol.data.local.ChatMessageEntity(
+                    scopeKey = TEST_OWNER.persistentKey(),
                     id = commandId,
                     sessionId = "session-456",
                     role = "USER",
@@ -8823,6 +8881,7 @@ class ChatViewModelTest {
             val id = "cached-${index.toString().padStart(5, '0')}"
             fakeRepo.dao.addMessageDirect(
                 com.m57.hermescontrol.data.local.ChatMessageEntity(
+                    scopeKey = TEST_OWNER.persistentKey(),
                     id = id,
                     sessionId = "session-456",
                     role = "user",
@@ -8999,6 +9058,7 @@ class ChatViewModelTest {
                     }
                 fakeRepo.dao.addMessageDirect(
                     com.m57.hermescontrol.data.local.ChatMessageEntity(
+                        scopeKey = TEST_OWNER.persistentKey(),
                         id = id,
                         sessionId = "session-456",
                         role = role.name,
@@ -9049,6 +9109,7 @@ class ChatViewModelTest {
         runTest {
             fakeRepo.dao.addMessageDirect(
                 com.m57.hermescontrol.data.local.ChatMessageEntity(
+                    scopeKey = TEST_OWNER.persistentKey(),
                     id = "uuid-tool",
                     sessionId = "session-456",
                     role = "TOOL",
@@ -9577,6 +9638,7 @@ class ChatViewModelTest {
         (1..350).forEach { index ->
             fakeRepo.dao.addMessageDirect(
                 com.m57.hermescontrol.data.local.ChatMessageEntity(
+                    scopeKey = TEST_OWNER.persistentKey(),
                     id = "rest-session-456-$index",
                     sessionId = "session-456",
                     role = "ASSISTANT",
@@ -11865,7 +11927,12 @@ class ChatViewModelTest {
                 assertEquals(PendingSendState.UNKNOWN, store.all().single().state)
                 assertEquals(acknowledged, store.all().single().userOrderingReleased)
                 assertEquals(before, vm.uiState.value.messages)
-                assertTrue(fakeRepo.dao.getMessagesForSession(session).any { it.id == receipt.id })
+                assertTrue(
+                    fakeRepo.dao.getMessagesForSession(TEST_OWNER.persistentKey(), session).any {
+                        it.id ==
+                            receipt.id
+                    },
+                )
             }
             verify(exactly = 1) { HermesWsClient.sendMessage(session, "dismiss-first", any(), any()) }
         }
@@ -11977,7 +12044,9 @@ class ChatViewModelTest {
 
             assertTrue(store.all().isEmpty())
             assertEquals(messagesBefore, vm.uiState.value.messages)
-            assertTrue(fakeRepo.dao.getMessagesForSession(session).any { it.id == history.id })
+            assertTrue(
+                fakeRepo.dao.getMessagesForSession(TEST_OWNER.persistentKey(), session).any { it.id == history.id },
+            )
             assertEquals(listOf(attachment), vm.uiState.value.pendingAttachments)
             assertTrue(file.exists())
             verify(exactly = 1) { HermesWsClient.sendMessage(session, "preserved", any(), any()) }

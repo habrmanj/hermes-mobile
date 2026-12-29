@@ -2,6 +2,7 @@ package com.m57.hermescontrol.ui.chat
 
 import com.m57.hermescontrol.data.local.ChatMessageDao
 import com.m57.hermescontrol.data.local.ChatMessageEntity
+import com.m57.hermescontrol.data.local.DataScope
 import com.m57.hermescontrol.data.local.canonicalMessageOrder
 import com.m57.hermescontrol.data.local.toEntity
 import com.m57.hermescontrol.data.local.toUiModel
@@ -13,16 +14,24 @@ import com.m57.hermescontrol.data.local.toUiModel
  * UI state management and WebSocket event handling.
  */
 open class ChatPersistenceRepository(
+    owner: DataScope,
     private val daoProvider: suspend () -> ChatMessageDao,
 ) {
-    constructor(dao: ChatMessageDao) : this({ dao })
+    constructor(owner: DataScope, dao: ChatMessageDao) : this(owner, { dao })
+
+    // Bind once, before dispatch. Never resolve identity on a worker or after opening Room.
+    private val scopeKey = owner.persistentKey()
+
+    fun interface Factory {
+        fun forScope(owner: DataScope?): ChatPersistenceRepository?
+    }
 
     /** Persist a single message for the given session. */
     suspend fun persistMessage(
         message: ChatMessage,
         sessionId: String,
     ) {
-        daoProvider().upsert(message.toEntity(sessionId))
+        daoProvider().upsert(message.toEntity(sessionId, scopeKey))
     }
 
     /** Persist multiple messages in one transaction. */
@@ -30,14 +39,14 @@ open class ChatPersistenceRepository(
         messages: List<ChatMessage>,
         sessionId: String,
     ) {
-        val entities = messages.map { it.toEntity(sessionId) }
+        val entities = messages.map { it.toEntity(sessionId, scopeKey) }
         daoProvider().upsertAll(entities)
     }
 
     /** Load cached messages for a session from Room. */
     suspend fun loadMessages(sessionId: String): List<ChatMessage> {
         val dao = daoProvider()
-        return restoreLocalAnchors(dao.getMessagesForSession(sessionId), dao, sessionId)
+        return restoreLocalAnchors(dao.getMessagesForSession(scopeKey, sessionId), dao, sessionId)
     }
 
     /** Resolve a pending predecessor even when it falls outside the current cache page. */
@@ -52,7 +61,7 @@ open class ChatPersistenceRepository(
             val id = message.localPredecessorId
             if (!message.isPermanentlyLocal() || id == null) return@map message
             if (id !in predecessors) {
-                val predecessor = dao.getMessage(id)?.takeIf { it.sessionId == sessionId }
+                val predecessor = dao.getMessage(scopeKey, sessionId, id)
                 predecessors[id] =
                     predecessor?.let { canonicalMessageOrder(it.restId ?: it.id, sessionId) }
             }
@@ -82,9 +91,9 @@ open class ChatPersistenceRepository(
         val dao = daoProvider()
         val rows =
             if (before == null) {
-                dao.getLatestMessagePage(sessionId, limit + 1)
+                dao.getLatestMessagePage(scopeKey, sessionId, limit + 1)
             } else {
-                dao.getMessagePage(sessionId, before.group, before.order, before.id, limit + 1)
+                dao.getMessagePage(scopeKey, sessionId, before.group, before.order, before.id, limit + 1)
             }
         val page = rows.take(limit)
         val oldest = page.lastOrNull()
@@ -101,7 +110,7 @@ open class ChatPersistenceRepository(
         sessionId: String,
     ) {
         val dao = daoProvider()
-        messages.forEach { dao.confirmIdentity(it.toEntity(sessionId)) }
+        messages.forEach { dao.confirmIdentity(it.toEntity(sessionId, scopeKey)) }
     }
 
     /** Atomic authoritative history swap; returns all retained local/UUID rows. */
@@ -112,17 +121,20 @@ open class ChatPersistenceRepository(
         val dao = daoProvider()
         val canonical =
             messages.mapNotNull { message ->
-                message.canonicalRestId?.let { message.copy(id = it, restId = null).toEntity(sessionId) }
+                message.canonicalRestId?.let { message.copy(id = it, restId = null).toEntity(sessionId, scopeKey) }
             }
-        return restoreLocalAnchors(dao.replaceCanonicalHistory(sessionId, canonical), dao, sessionId)
+        return restoreLocalAnchors(dao.replaceCanonicalHistory(scopeKey, sessionId, canonical), dao, sessionId)
     }
 
     /** Clear all cached messages for a session (e.g. after /undo rewind). */
     suspend fun clearMessagesForSession(sessionId: String) {
-        daoProvider().deleteMessagesForSession(sessionId)
+        daoProvider().deleteMessagesForSession(scopeKey, sessionId)
     }
 
-    suspend fun deleteMessage(id: String) {
-        daoProvider().deleteUnconfirmedMessage(id)
+    suspend fun deleteMessage(
+        sessionId: String,
+        id: String,
+    ) {
+        daoProvider().deleteUnconfirmedMessage(scopeKey, sessionId, id)
     }
 }

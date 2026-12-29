@@ -4,6 +4,7 @@ import com.m57.hermescontrol.data.local.toEntity
 import com.m57.hermescontrol.data.local.toUiModel
 import com.m57.hermescontrol.data.model.SessionMessage
 import com.m57.hermescontrol.data.ws.WsEvent
+import com.m57.hermescontrol.ui.chat.fakes.TEST_OWNER
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -225,9 +226,9 @@ class GatewayNoticeTest {
     @Test
     fun roomRoundTripNormalizesLegacyAssistantSentinel() {
         val legacy = ChatMessage(id = "x", role = MessageRole.ASSISTANT, content = "Operation interrupted.")
-        val restored = legacy.toEntity("s").toUiModel()
+        val restored = legacy.toEntity("s", TEST_OWNER.persistentKey()).toUiModel()
         assertEquals(MessageRole.SYSTEM, restored.role)
         val prose = ChatMessage(id = "y", role = MessageRole.ASSISTANT, content = "fine")
-        assertEquals(MessageRole.ASSISTANT, prose.toEntity("s").toUiModel().role)
+        assertEquals(MessageRole.ASSISTANT, prose.toEntity("s", TEST_OWNER.persistentKey()).toUiModel().role)
     }
 }

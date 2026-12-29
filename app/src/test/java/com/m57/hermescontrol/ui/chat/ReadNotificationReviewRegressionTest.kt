@@ -17,6 +17,7 @@ import com.m57.hermescontrol.notification.ReplyNotificationTracker
 import com.m57.hermescontrol.notification.TurnCorrelationTracker
 import com.m57.hermescontrol.notification.TurnRowResolver
 import com.m57.hermescontrol.notification.correlateCompletedTurnRow
+import com.m57.hermescontrol.ui.chat.fakes.TEST_OWNER
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -84,7 +85,7 @@ class ReadNotificationReviewRegressionTest {
     @Test
     fun roomRoundTripMustRetainCompletionIdentity() {
         val live = ChatMessage(role = MessageRole.ASSISTANT, content = "Done", completionId = "new-completion")
-        val restored = live.toEntity("session").toUiModel()
+        val restored = live.toEntity("session", TEST_OWNER.persistentKey()).toUiModel()
         assertEquals("Room reload lost notification identity", "new-completion", restored.completionId)
     }
 
@@ -209,7 +210,7 @@ class ReadNotificationReviewRegressionTest {
         assertEquals("comp", dedupeCachedMessages(listOf(live, rest)).single().completionId)
         assertEquals("comp", mergeCachedTranscriptPage(listOf(rest), listOf(live)).single().completionId)
         assertEquals("comp", mergeTranscriptWithLive(listOf(rest), listOf(live)).single().completionId)
-        val restored = rest.copy(completionId = "comp").toEntity("session").toUiModel()
+        val restored = rest.copy(completionId = "comp").toEntity("session", TEST_OWNER.persistentKey()).toUiModel()
         val richWithoutCompletion = live.copy(completionId = null)
         val merged = mergeCachedTranscriptPage(listOf(restored), listOf(richWithoutCompletion)).single()
         assertEquals("ws", merged.id)
@@ -294,7 +295,7 @@ class ReadNotificationReviewRegressionTest {
         postTarget("Done")
         val old =
             ChatMessage(role = MessageRole.ASSISTANT, content = "Done yesterday; unrelated old response")
-                .toEntity("session")
+                .toEntity("session", TEST_OWNER.persistentKey())
                 .toUiModel()
         val cancelled =
             ReplyNotificationTracker.onMessageVisible(

@@ -636,9 +636,9 @@ data class ContextBreakdown(
 class ChatViewModel(
     application: Application,
     private val startCleanup: Boolean,
-    repo: ChatPersistenceRepository =
-        ChatPersistenceRepository {
-            HermesDatabase.get(application).chatMessageDao()
+    private val repo: ChatPersistenceRepository.Factory =
+        ChatPersistenceRepository.Factory { owner ->
+            owner?.let { ChatPersistenceRepository(it) { HermesDatabase.get(application).chatMessageDao() } }
         },
     slashUsageStore: SlashUsageStore = SlashUsageStore(application.applicationContext),
     searchDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.Default,
@@ -674,7 +674,7 @@ class ChatViewModel(
     private var localTranscriptPersistenceTail: Job? = null
 
     /** Guarded by localTranscriptAppendLock; advanced only after the RPC replacement commits. */
-    private val compressedHistoryEpochs = mutableMapOf<String, Pair<Long, Long>>()
+    private val compressedHistoryEpochs = mutableMapOf<Pair<String?, String>, Pair<Long, Long>>()
     val connectionOperationState: StateFlow<ConnectionOperationUiState> = connectionOperationDelegate.state
 
     private val voiceLiveGrantCache = VoiceLiveGrantCache(voiceLiveRepository)
@@ -842,6 +842,7 @@ class ChatViewModel(
     )
 
     private data class SendOwner(
+        val dataScope: DataScope?,
         val scope: String,
         val storageSessionId: String,
         val agentSessionId: String,
@@ -1001,6 +1002,7 @@ class ChatViewModel(
      * the background without touching the active viewport.
      */
     private data class DetachedMint(
+        val owner: DataScope?,
         val scope: String,
         val prompt: PendingPrompt,
     )
@@ -1200,7 +1202,9 @@ class ChatViewModel(
     private val accountUsageRequestSequence = AtomicLong(0L)
 
     // ── Session persistence ──────────────────────────────────────────────
-    private val repo: ChatPersistenceRepository = repo
+    // Bind to the displayed conversation, even while a profile-switch event is in flight.
+    private fun history() = repo.forScope(_uiState.value.composerScope)
+
     private val slashUsageStore: SlashUsageStore = slashUsageStore
     private val slashDispatcher = SlashCommandDispatcher()
 
@@ -1310,7 +1314,7 @@ class ChatViewModel(
             uiState = _uiState,
             scope = viewModelScope,
             ioDispatcher = ioDispatcher,
-            persistMessage = { msg, sid -> repo.persistMessage(msg, sid) },
+            persistMessage = { msg, sid, owner -> repo.forScope(owner)?.persistMessage(msg, sid) },
             wsClient = wsClient,
             trackRequest = { id, method -> trackRequest(id, method) },
             respondToServerRequest = { id, result -> wsClient.respondToServerRequest(id, result) },
@@ -2432,11 +2436,13 @@ class ChatViewModel(
     }
 
     private fun dispatchReducerEffects(effects: List<ReducerEffect>) {
+        val history = history()
+        val sessionId = _uiState.value.currentSessionId
         for (effect in effects) {
             when (effect) {
                 is ReducerEffect.PersistMessage -> {
                     viewModelScope.launch(ioDispatcher) {
-                        repo.persistMessage(effect.message, effect.sessionId)
+                        history?.persistMessage(effect.message, effect.sessionId)
                     }
                 }
 
@@ -2470,7 +2476,9 @@ class ChatViewModel(
                 }
 
                 is ReducerEffect.DeleteLocalMessage -> {
-                    viewModelScope.launch(ioDispatcher) { repo.deleteMessage(effect.messageId) }
+                    if (sessionId != null) {
+                        viewModelScope.launch(ioDispatcher) { history?.deleteMessage(sessionId, effect.messageId) }
+                    }
                 }
 
                 is ReducerEffect.AutoSpeakReply -> {
@@ -3616,7 +3624,7 @@ class ChatViewModel(
                 if (e is CancellationException) throw e
                 Log.w(TAG, "Failed to persist detached mint receipt for $storageId", e)
             }
-            runCatching { repo.persistMessage(prompt.userMessage, storageId) }
+            runCatching { repo.forScope(detached.owner)?.persistMessage(prompt.userMessage, storageId) }
             val onSent: (String) -> Unit = { reqId ->
                 trackSessionRequest(
                     id = reqId,
@@ -3685,7 +3693,7 @@ class ChatViewModel(
         agentSessionId: String,
         scope: String = sendScope(),
         generation: Long = sessionGeneration,
-    ): SendOwner = SendOwner(scope, storageSessionId, agentSessionId, generation)
+    ): SendOwner = SendOwner(_uiState.value.composerScope, scope, storageSessionId, agentSessionId, generation)
 
     /** Context invalidation and synchronous WS enqueue are serialized on Main. */
     private suspend fun <T> withCurrentSendOwner(
@@ -3843,7 +3851,7 @@ class ChatViewModel(
                                 true
                             }
                         }
-                    if (committed) repo.persistMessage(stagedMessage, owner.storageSessionId)
+                    if (committed) repo.forScope(owner.dataScope)?.persistMessage(stagedMessage, owner.storageSessionId)
                 }
 
                 reservation.wasStreaming && staged.mode == BusySendMode.INTERRUPT -> {
@@ -4048,9 +4056,11 @@ class ChatViewModel(
     }
 
     private fun removeUnconfirmedBubble(messageId: String) {
+        val history = history()
+        val sessionId = _uiState.value.currentSessionId ?: return
         val row = _uiState.value.messages.firstOrNull { it.id == messageId && it.canonicalRestId == null } ?: return
         _uiState.update { state -> state.copy(messages = state.messages.filterNot { it.id == row.id }) }
-        viewModelScope.launch(ioDispatcher) { repo.deleteMessage(row.id) }
+        viewModelScope.launch(ioDispatcher) { history?.deleteMessage(sessionId, row.id) }
     }
 
     private fun failOutgoingBeforeSubmit(
@@ -4691,10 +4701,11 @@ class ChatViewModel(
 
         if (busy && mode == BusySendMode.QUEUE) {
             queuedStagingIds.add(userMessage.id)
+            val history = history()
             viewModelScope.launch(ioDispatcher) {
                 try {
                     stageQueuedAttachments(sendStore.all().first { it.id == userMessage.id })
-                    repo.persistMessage(userMessage, storageSessionId)
+                    history?.persistMessage(userMessage, storageSessionId)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     failOutgoingBeforeSubmit(userMessage.id, "Could not retain queued attachment")
@@ -5097,7 +5108,7 @@ class ChatViewModel(
                     return@launch
                 }
                 try {
-                    repo.persistMessage(msgToPersist, owner.storageSessionId)
+                    repo.forScope(owner.dataScope)?.persistMessage(msgToPersist, owner.storageSessionId)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     Log.e(TAG, "Failed to persist outgoing message", e)
@@ -5909,7 +5920,8 @@ class ChatViewModel(
         }
         publishPendingSends()
         if (busy) {
-            viewModelScope.launch(ioDispatcher) { repo.persistMessage(userMessage, storageId) }
+            val history = history()
+            viewModelScope.launch(ioDispatcher) { history?.persistMessage(userMessage, storageId) }
         } else {
             dispatchPrompt(
                 text = arg,
@@ -6286,6 +6298,7 @@ class ChatViewModel(
     }
 
     private fun dispatchViaRpc(command: String) {
+        val generation = sessionGeneration
         val sessionId = runtimeSessionId
         if (sessionId == null) {
             addAssistantMessage("No active session. Use `/new` to create one.")
@@ -6367,6 +6380,7 @@ class ChatViewModel(
                         ),
                         suppressErrorEvent = true,
                     )
+                if (generation != sessionGeneration) return@launch
                 val map = result.toAny() as? Map<*, *>
                 val dispatchType = map?.get("type") as? String
                 val consumed =
@@ -6405,6 +6419,7 @@ class ChatViewModel(
                             CommandDispatchParams(name = name, arg = arg, sessionId = sessionId),
                             suppressErrorEvent = true,
                         )
+                    if (generation != sessionGeneration) return@launch
                     val map = result.toAny() as? Map<*, *>
                     val dispatchType = map?.get("type") as? String
                     if (dispatchType != null) {
@@ -6487,7 +6502,9 @@ class ChatViewModel(
             synchronized(localTranscriptAppendLock) {
                 var placed = message
                 var sessionId: String? = null
+                var owner: DataScope? = null
                 _uiState.update { state ->
+                    owner = state.composerScope
                     placed = message.withLocalTranscriptAnchor(state.messages)
                     sessionId = state.currentSessionId
                     state.copy(messages = state.messages + placed)
@@ -6495,7 +6512,9 @@ class ChatViewModel(
                 val capturedMessage = placed
                 val capturedSessionId = sessionId
                 val previousWrite = localTranscriptPersistenceTail
-                val capturedEpoch = capturedSessionId?.let { compressedHistoryEpochs[it]?.first } ?: 0L
+                val capturedOwner = owner
+                val key = capturedSessionId?.let { capturedOwner?.persistentKey() to it }
+                val capturedEpoch = key?.let { compressedHistoryEpochs[it]?.first } ?: 0L
                 val job =
                     if (persist && capturedSessionId != null) {
                         viewModelScope
@@ -6503,7 +6522,7 @@ class ChatViewModel(
                                 previousWrite?.join()
                                 val reanchor =
                                     synchronized(localTranscriptAppendLock) {
-                                        compressedHistoryEpochs[capturedSessionId]
+                                        compressedHistoryEpochs[key]
                                             ?.takeIf { it.first != capturedEpoch }
                                             ?.second
                                     }
@@ -6515,10 +6534,12 @@ class ChatViewModel(
                                     } else {
                                         capturedMessage
                                     }
-                                repo.persistMessage(persisted, capturedSessionId)
+                                repo.forScope(capturedOwner)?.persistMessage(persisted, capturedSessionId)
                                 if (reanchor != null && persisted !== capturedMessage) {
                                     _uiState.update { state ->
-                                        if (state.currentSessionId != capturedSessionId) {
+                                        if (state.composerScope != capturedOwner ||
+                                            state.currentSessionId != capturedSessionId
+                                        ) {
                                             state
                                         } else {
                                             state.copy(
@@ -6594,6 +6615,7 @@ class ChatViewModel(
     }
 
     private fun performUndo(count: String) {
+        val generation = sessionGeneration
         val sessionId = runtimeSessionId
         if (sessionId == null) {
             addAssistantMessage("No active session to undo.")
@@ -6639,7 +6661,7 @@ class ChatViewModel(
                         } else {
                             ""
                         }
-                    handlePrefillResult(prefill, notice)
+                    if (generation == sessionGeneration) handlePrefillResult(prefill, notice)
                 } catch (e: HermesWsClient.HermesRpcException) {
                     addAssistantMessage(e.message ?: "Failed to undo.")
                 } catch (e: Exception) {
@@ -6656,7 +6678,7 @@ class ChatViewModel(
                         RpcMethods.COMMAND_DISPATCH,
                         CommandDispatchParams(name = legacyVerb, arg = count, sessionId = sessionId),
                     )
-                handleDispatchResult(result.toAny())
+                if (generation == sessionGeneration) handleDispatchResult(result.toAny())
             } catch (e: HermesWsClient.HermesRpcException) {
                 addAssistantMessage(e.message ?: "Failed to undo.")
             } catch (e: Exception) {
@@ -6666,6 +6688,7 @@ class ChatViewModel(
     }
 
     private fun performRetry() {
+        val history = history()
         val sessionId = runtimeSessionId
         if (sessionId == null) {
             addAssistantMessage("No active session to retry.")
@@ -6693,12 +6716,13 @@ class ChatViewModel(
                             ?.takeIf { it.isNotBlank() }
                             ?: target.content
                     if (storageSessionId != null) {
-                        repo.clearMessagesForSession(storageSessionId)
+                        history?.clearMessagesForSession(storageSessionId)
+                        if (!isCurrentSessionRequest(storageSessionId, generation)) return@launch
                         _uiState.update { it.copy(messages = emptyList()) }
                         loadSessionMessages(storageSessionId, generation)
                     }
                     withContext(Dispatchers.Main) {
-                        submitPrompt(promptText)
+                        if (sessionGeneration == generation) submitPrompt(promptText)
                     }
                 } catch (e: HermesWsClient.HermesRpcException) {
                     addAssistantMessage(e.message ?: "Failed to retry.")
@@ -7031,6 +7055,9 @@ class ChatViewModel(
         replacement: List<ChatMessage>,
     ): Boolean {
         if (!isCurrentSessionRequest(sessionId, generation)) return false
+        val owner = _uiState.value.composerScope
+        val history = repo.forScope(owner) ?: return false
+        val key = owner?.persistentKey() to sessionId
         val replacementTail =
             replacement
                 .mapNotNull { it.canonicalRestId?.substringAfterLast('-')?.toLongOrNull() }
@@ -7043,7 +7070,7 @@ class ChatViewModel(
                         predecessor?.join()
                         if (!isCurrentSessionRequest(sessionId, generation)) return@async false
                         val retained =
-                            repo
+                            history
                                 .replaceCanonicalHistory(sessionId, replacement)
                                 // #1696: retained rows come from Room with the raw
                                 // directive; derive against the current connection.
@@ -7052,8 +7079,8 @@ class ChatViewModel(
                         if (!isCurrentSessionRequest(sessionId, generation)) return@async false
                         val retainedById = retained.associateBy { it.id }
                         synchronized(localTranscriptAppendLock) {
-                            val nextEpoch = (compressedHistoryEpochs[sessionId]?.first ?: 0L) + 1L
-                            compressedHistoryEpochs[sessionId] = nextEpoch to replacementTail
+                            val nextEpoch = (compressedHistoryEpochs[key]?.first ?: 0L) + 1L
+                            compressedHistoryEpochs[key] = nextEpoch to replacementTail
                             _uiState.update { state ->
                                 if (!isCurrentSessionRequest(sessionId, generation)) {
                                     state
@@ -7199,6 +7226,7 @@ class ChatViewModel(
         message: String,
         notice: String,
     ) {
+        val history = history()
         val storageSessionId = _uiState.value.currentSessionId
         if (message.isNotBlank()) {
             _uiState.update { it.copy(pendingPrefillText = message) }
@@ -7214,8 +7242,9 @@ class ChatViewModel(
             val generation = sessionGeneration
             viewModelScope.launch {
                 withContext(ioDispatcher) {
-                    repo.clearMessagesForSession(storageSessionId)
+                    history?.clearMessagesForSession(storageSessionId)
                 }
+                if (!isCurrentSessionRequest(storageSessionId, generation)) return@launch
                 _uiState.update { it.copy(messages = emptyList()) }
                 loadSessionMessages(storageSessionId, generation)
                 addSystemMessage(feedback, persist = true)
@@ -8540,13 +8569,16 @@ class ChatViewModel(
     }
 
     private suspend fun readCachedPage(
+        history: ChatPersistenceRepository?,
         sessionId: String,
         generation: Long,
         isCurrent: () -> Boolean = { isCurrentSessionRequest(sessionId, generation) },
     ): Boolean {
         val before = cacheCursor
         // Room suspend queries own their IO executor; entity mapping/dedup runs on Default.
-        val page = withContext(historyDispatcher) { repo.loadPage(sessionId, before, MESSAGE_PAGE_SIZE) }
+        val page =
+            withContext(historyDispatcher) { history?.loadPage(sessionId, before, MESSAGE_PAGE_SIZE) }
+                ?: ChatPersistenceRepository.Page(emptyList(), null, false)
         val valid = { isCurrent() && cacheCursor == before }
         if (!valid()) return false
         mergeHistoryPage(valid, cached = true) {
@@ -8587,11 +8619,12 @@ class ChatViewModel(
         sessionId: String,
         generation: Long,
     ): Job {
+        val history = history()
         cacheJob?.cancel()
         return viewModelScope
             .launch {
                 try {
-                    readCachedPage(sessionId, generation)
+                    readCachedPage(history, sessionId, generation)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -8626,6 +8659,7 @@ class ChatViewModel(
         syncJob?.cancel()
         isSyncingMessages = false
         _uiState.update { it.copy(isLoadingOlder = false) }
+        val history = history()
         val valid = { isCurrentHydration(sessionId, generation, requestSequence) }
         return viewModelScope
             .launch {
@@ -8672,7 +8706,7 @@ class ChatViewModel(
                                         mediaUrl = ::gatewayMediaUrl,
                                     )
                                 } ?: return@launch
-                            persistHistoryPage(page, sessionId)
+                            persistHistoryPage(history, page, sessionId)
                             if (!valid()) return@launch
                             latestPaging = useLatest
                             pagingProtocolProbed = true
@@ -8719,21 +8753,23 @@ class ChatViewModel(
     }
 
     private suspend fun persistHistoryPage(
+        history: ChatPersistenceRepository?,
         page: List<ChatMessage>,
         sessionId: String,
     ) {
         val scope = sendScope()
         val generation = sessionGeneration
+        if (history == null) return
         // A mapped page can reuse a live WS message. Never overwrite its newer persisted
         // version with the snapshot used for mapping; WS owns persistence of those IDs.
         val pageIds = page.mapNotNull { it.canonicalRestId }.toSet()
         val aliases = _uiState.value.messages.filter { it.restId in pageIds && !RestMessageId.isRest(it.id) }
         withContext(historyDispatcher) {
-            repo.persistMessages(
+            history.persistMessages(
                 page.mapNotNull { message -> message.canonicalRestId?.let { message.copy(id = it, restId = null) } },
                 sessionId,
             )
-            repo.confirmIdentities(aliases, sessionId)
+            history.confirmIdentities(aliases, sessionId)
         }
         if (!isCurrentSessionRequest(sessionId, generation) || scope != sendScope()) return
         val scopedPending =
@@ -8836,8 +8872,9 @@ class ChatViewModel(
         _uiState.update { it.copy(messages = (it.messages + finalized).dedupeById()) }
         val sid = _uiState.value.currentSessionId
         if (sid != null) {
+            val history = history()
             viewModelScope.launch(ioDispatcher) {
-                repo.persistMessage(finalized, sid)
+                history?.persistMessage(finalized, sid)
             }
         }
         return finalized
@@ -8931,6 +8968,7 @@ class ChatViewModel(
         ) {
             detachedMintsByGeneration[previousGeneration] =
                 DetachedMint(
+                    owner = _uiState.value.composerScope,
                     scope = sendScope(),
                     prompt = departingPrompt,
                 )
@@ -9334,6 +9372,7 @@ class ChatViewModel(
         if (!fromCache && (hydrationJob?.isActive == true || isSyncingMessages || !serverHasOlder)) return
         val generation = sessionGeneration
         val requestSequence = activeHydrationRequestSequence
+        val history = history()
         val valid = { isCurrentHydration(sessionId, generation, requestSequence) }
         _uiState.update { it.copy(isLoadingOlder = true) }
         olderJob =
@@ -9341,7 +9380,7 @@ class ChatViewModel(
                 try {
                     while (cacheHasOlder || !cacheLoaded) {
                         val beforeMessages = _uiState.value.messages
-                        if (!readCachedPage(sessionId, generation, valid)) return@launch
+                        if (!readCachedPage(history, sessionId, generation, valid)) return@launch
                         val afterMessages = _uiState.value.messages
                         val addedRows =
                             withContext(historyDispatcher) {
@@ -9384,7 +9423,7 @@ class ChatViewModel(
                                         mediaUrl = ::gatewayMediaUrl,
                                     )
                                 } ?: return@launch
-                            persistHistoryPage(page, sessionId)
+                            persistHistoryPage(history, page, sessionId)
                             if (!valid()) return@launch
                             loadedMessageOffset = if (useLatest) returnedOffset + raw.size else returnedOffset
                             serverHasOlder = raw.isNotEmpty() &&
@@ -9435,6 +9474,7 @@ class ChatViewModel(
         }
         val generation = sessionGeneration
         val requestSequence = activeHydrationRequestSequence
+        val history = history()
         val valid = { isCurrentHydration(sessionId, generation, requestSequence) }
         // #1427: acceptance alone is normal live UX. Only a completed turn followed by
         // successful history verification can move its still-unmatched receipts into recovery.
@@ -9514,7 +9554,7 @@ class ChatViewModel(
                                     mediaUrl = ::gatewayMediaUrl,
                                 )
                             } ?: return@launch
-                        persistHistoryPage(page, sessionId)
+                        persistHistoryPage(history, page, sessionId)
                         if (switchedToLatest && valid()) {
                             latestPaging = true
                             pagingProtocolProbed = true
@@ -10391,8 +10431,9 @@ class ChatViewModel(
 
         // Persist — OUTSIDE update{}
         if (persist && sessionId != null) {
+            val history = history()
             viewModelScope.launch(ioDispatcher) {
-                repo.persistMessage(msg, sessionId)
+                history?.persistMessage(msg, sessionId)
             }
         }
     }

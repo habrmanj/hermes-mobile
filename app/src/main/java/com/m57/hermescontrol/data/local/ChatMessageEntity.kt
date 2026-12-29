@@ -3,24 +3,23 @@ package com.m57.hermescontrol.data.local
 import androidx.room3.ColumnInfo
 import androidx.room3.Entity
 import androidx.room3.Index
-import androidx.room3.PrimaryKey
 
 /**
  * Persisted chat message. Maps to the [com.m57.hermescontrol.ui.chat.ChatMessage]
  * UI model but is stored independently so it survives process death.
  *
- * Messages are scoped by [sessionId] so switching sessions loads the right
+ * Messages are scoped by [scopeKey] and [sessionId] so switching sessions loads the right
  * thread. [sortOrder] preserves numeric server order or local insertion order;
  * [timestamp] is display metadata only.
  */
 @Entity(
     tableName = "chat_messages",
+    primaryKeys = ["scope_key", "session_id", "id"],
     indices = [
-        Index(value = ["session_id", "sort_group", "sort_order", "id"]),
+        Index(value = ["scope_key", "session_id", "sort_group", "sort_order", "id"]),
     ],
 )
 data class ChatMessageEntity(
-    @PrimaryKey
     val id: String,
     @ColumnInfo(name = "session_id")
     val sessionId: String,
@@ -60,6 +59,8 @@ data class ChatMessageEntity(
     val localAnchorOrder: Long? = null,
     @ColumnInfo(name = "local_predecessor_id")
     val localPredecessorId: String? = null,
+    @ColumnInfo(name = "scope_key")
+    val scopeKey: String,
 )
 
 internal fun ChatMessageEntity.isSessionStartMarker(): Boolean =

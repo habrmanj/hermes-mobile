@@ -102,7 +102,7 @@ open class NotificationReplyReceiver : BroadcastReceiver() {
                                 com.m57.hermescontrol.data.local.HermesDatabase
                                     .get(context)
                             val dao = db.chatMessageDao()
-                            if (!dao.sessionExists(sessionId)) {
+                            if (!dao.sessionExists(owner.persistentKey(), sessionId)) {
                                 android.util.Log.w(
                                     "NotificationReply",
                                     "Ignoring reply for unknown session: $sessionId",
@@ -137,6 +137,7 @@ open class NotificationReplyReceiver : BroadcastReceiver() {
 
                             val entity =
                                 com.m57.hermescontrol.data.local.ChatMessageEntity(
+                                    scopeKey = owner.persistentKey(),
                                     id =
                                         java.util.UUID
                                             .randomUUID()

@@ -3,6 +3,7 @@ package com.m57.hermescontrol.data.local
 import com.m57.hermescontrol.ui.chat.ChatMessage
 import com.m57.hermescontrol.ui.chat.MessageProvenance
 import com.m57.hermescontrol.ui.chat.MessageRole
+import com.m57.hermescontrol.ui.chat.fakes.TEST_OWNER
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -23,6 +24,7 @@ class ChatMessageMapperTest {
 
     private fun createEntityWithRole(role: String): ChatMessageEntity =
         ChatMessageEntity(
+            scopeKey = TEST_OWNER.persistentKey(),
             id = "id",
             sessionId = "session",
             role = role,
@@ -32,6 +34,7 @@ class ChatMessageMapperTest {
 
     private fun createEntityWithToolStatus(status: String?): ChatMessageEntity =
         ChatMessageEntity(
+            scopeKey = TEST_OWNER.persistentKey(),
             id = "id",
             sessionId = "session",
             role = "TOOL",
@@ -48,7 +51,7 @@ class ChatMessageMapperTest {
                 role = MessageRole.USER,
                 content = "not submitted",
                 messageProvenance = MessageProvenance.LOCAL_PENDING,
-            ).toEntity("s").toUiModel()
+            ).toEntity("s", TEST_OWNER.persistentKey()).toUiModel()
         assertEquals(MessageProvenance.LOCAL_PENDING, roundTripped.messageProvenance)
     }
 
@@ -56,6 +59,7 @@ class ChatMessageMapperTest {
     fun unknownPersistedProvenanceDoesNotInventDeliveryEvidence() {
         val entity =
             ChatMessageEntity(
+                scopeKey = TEST_OWNER.persistentKey(),
                 id = "legacy",
                 sessionId = "s",
                 role = "USER",
@@ -70,6 +74,7 @@ class ChatMessageMapperTest {
     fun sessionStartMarkerDoesNotAcquireLocalOrder() {
         val entity =
             ChatMessageEntity(
+                scopeKey = TEST_OWNER.persistentKey(),
                 id = "uuid-session-created",
                 sessionId = "s",
                 role = "SYSTEM",

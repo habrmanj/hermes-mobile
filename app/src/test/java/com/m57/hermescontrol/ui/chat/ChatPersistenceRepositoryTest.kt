@@ -1,6 +1,7 @@
 package com.m57.hermescontrol.ui.chat
 
 import com.m57.hermescontrol.ui.chat.fakes.FakeChatMessageDao
+import com.m57.hermescontrol.ui.chat.fakes.TEST_OWNER
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -24,7 +25,7 @@ class ChatPersistenceRepositoryTest {
             repository.persistMessage(command, "s")
             repository.persistMessage(later, "s")
 
-            val freshRepository = ChatPersistenceRepository(dao)
+            val freshRepository = ChatPersistenceRepository(TEST_OWNER, dao)
             val cached = freshRepository.loadPage("s", null, 150).messages
             val restored = mergeCachedTranscriptPage(cached, emptyList())
             val expected = listOf(earlier.id, command.id, later.id)
@@ -42,7 +43,7 @@ class ChatPersistenceRepositoryTest {
             val ready = kotlinx.coroutines.CompletableDeferred<Unit>()
             var calls = 0
             val lazyRepository =
-                ChatPersistenceRepository {
+                ChatPersistenceRepository(TEST_OWNER) {
                     calls++
                     ready.await()
                     dao
@@ -60,14 +61,14 @@ class ChatPersistenceRepositoryTest {
             org.junit.Assert.assertFalse(pending.isCompleted)
             ready.complete(Unit)
             pending.await()
-            assertEquals("pending", dao.getMessagesForSession("s").single().id)
+            assertEquals("pending", dao.getMessagesForSession(TEST_OWNER.persistentKey(), "s").single().id)
         }
 
     @Test
     fun providerFailureIsNotReportedAsEmptyHistory() =
         runTest {
             val failure = IllegalStateException("database unavailable")
-            val failing = ChatPersistenceRepository { throw failure }
+            val failing = ChatPersistenceRepository(TEST_OWNER) { throw failure }
             org.junit.Assert.assertSame(failure, runCatching { failing.loadMessages("s") }.exceptionOrNull())
         }
 
@@ -77,7 +78,7 @@ class ChatPersistenceRepositoryTest {
             val ready = kotlinx.coroutines.CompletableDeferred<com.m57.hermescontrol.data.local.ChatMessageDao>()
             var calls = 0
             val lazyRepository =
-                ChatPersistenceRepository {
+                ChatPersistenceRepository(TEST_OWNER) {
                     calls++
                     ready.await()
                 }
@@ -97,14 +98,14 @@ class ChatPersistenceRepositoryTest {
             assertEquals(0, dao.fullSessionReads)
             assertEquals(listOf(151), dao.pageLimits)
             val failure = IllegalStateException("database unavailable")
-            val failing = ChatPersistenceRepository { throw failure }
+            val failing = ChatPersistenceRepository(TEST_OWNER) { throw failure }
             org.junit.Assert.assertSame(failure, runCatching { failing.loadPage("s", null, 150) }.exceptionOrNull())
         }
 
     @Before
     fun setup() {
         dao = FakeChatMessageDao()
-        repository = ChatPersistenceRepository(dao)
+        repository = ChatPersistenceRepository(TEST_OWNER, dao)
     }
 
     @Test
@@ -121,7 +122,7 @@ class ChatPersistenceRepositoryTest {
 
             repository.persistMessage(message, sessionId)
 
-            val daoMessages = dao.getMessagesForSession(sessionId)
+            val daoMessages = dao.getMessagesForSession(TEST_OWNER.persistentKey(), sessionId)
             assertEquals(1, daoMessages.size)
             val entity = daoMessages.first()
             assertEquals("msg-1", entity.id)
@@ -140,8 +141,8 @@ class ChatPersistenceRepositoryTest {
                 "s",
             )
 
-            repository.deleteMessage("local")
-            repository.deleteMessage("confirmed")
+            repository.deleteMessage("s", "local")
+            repository.deleteMessage("s", "confirmed")
 
             val rows = repository.loadMessages("s")
             assertFalse(rows.any { it.id == "local" })
@@ -160,7 +161,7 @@ class ChatPersistenceRepositoryTest {
 
             repository.persistMessages(messages, sessionId)
 
-            val daoMessages = dao.getMessagesForSession(sessionId)
+            val daoMessages = dao.getMessagesForSession(TEST_OWNER.persistentKey(), sessionId)
             assertEquals(2, daoMessages.size)
 
             assertEquals("msg-2", daoMessages[0].id)
@@ -223,7 +224,7 @@ class ChatPersistenceRepositoryTest {
     fun loadPage_usesSeparateInitialAndCursorQueries() =
         runTest {
             val tracedDao = io.mockk.spyk(dao)
-            val pagedRepository = ChatPersistenceRepository(tracedDao)
+            val pagedRepository = ChatPersistenceRepository(TEST_OWNER, tracedDao)
             (1..3).forEach { index ->
                 pagedRepository.persistMessage(
                     ChatMessage(id = "row-$index", role = MessageRole.USER, content = "$index", timestamp = 10L),
@@ -238,9 +239,11 @@ class ChatPersistenceRepositoryTest {
             assertEquals(listOf("row-1"), second.messages.map { it.id })
             assertEquals(true, first.hasOlder)
             assertEquals(false, second.hasOlder)
-            io.mockk.coVerify(exactly = 1) { tracedDao.getLatestMessagePage("session", 3) }
-            io.mockk.coVerify(exactly = 1) { tracedDao.getMessagePage("session", 1, 2L, "row-2", 3) }
-            io.mockk.coVerify(exactly = 0) { tracedDao.getMessagesForSession(any()) }
+            io.mockk.coVerify(exactly = 1) { tracedDao.getLatestMessagePage(TEST_OWNER.persistentKey(), "session", 3) }
+            io.mockk.coVerify(
+                exactly = 1,
+            ) { tracedDao.getMessagePage(TEST_OWNER.persistentKey(), "session", 1, 2L, "row-2", 3) }
+            io.mockk.coVerify(exactly = 0) { tracedDao.getMessagesForSession(TEST_OWNER.persistentKey(), any()) }
         }
 
     @Test

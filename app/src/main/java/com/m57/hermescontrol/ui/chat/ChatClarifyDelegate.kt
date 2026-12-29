@@ -80,7 +80,7 @@ class ChatClarifyDelegate(
     private val uiState: MutableStateFlow<ChatUiState>,
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher,
-    private val persistMessage: suspend (ChatMessage, String) -> Unit,
+    private val persistMessage: suspend (ChatMessage, String, DataScope?) -> Unit,
     private val wsClient: HermesWsClient = HermesWsClient,
     private val trackRequest: (String, String) -> Unit = { _, _ -> },
     private val respondToServerRequest: ((String, JsonElement) -> Unit)? = null,
@@ -367,7 +367,7 @@ class ChatClarifyDelegate(
                         accepted = true
                         // The echo is already on screen since submit; store it now that it is final.
                         if (uiState.value.currentSessionId == sessionId && currentDataScope() == initialScope) {
-                            persistMessage(userMessage, sessionId)
+                            persistMessage(userMessage, sessionId, initialScope)
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -419,7 +419,7 @@ class ChatClarifyDelegate(
         }
 
         scope.launch(ioDispatcher) {
-            persistMessage(userMessage, sessionId)
+            persistMessage(userMessage, sessionId, initialScope)
         }
 
         scope.launch(ioDispatcher) {

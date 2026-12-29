@@ -30,6 +30,9 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Executes the generated Room DAO against SQLCipher, rather than reproducing its SQL in a fake. */
 @RunWith(AndroidJUnit4::class)
 class ChatMessagePagingDeviceTest {
+    private val owner = DataScope("connection", "https://gateway.example.test", "main")
+    private val scopeKey = owner.persistentKey()
+    private val legacy = ""
     private lateinit var context: Context
     private lateinit var database: HermesDatabase
     private lateinit var repository: ChatPersistenceRepository
@@ -69,8 +72,9 @@ class ChatMessagePagingDeviceTest {
                     HermesDatabase.MIGRATION_9_10,
                     HermesDatabase.MIGRATION_10_11,
                     HermesDatabase.MIGRATION_11_12,
+                    HermesDatabase.MIGRATION_12_13,
                 ).build()
-        repository = ChatPersistenceRepository(database.chatMessageDao())
+        repository = ChatPersistenceRepository(owner, database.chatMessageDao())
     }
 
     @After
@@ -169,11 +173,108 @@ class ChatMessagePagingDeviceTest {
         }
 
     @Test
+    fun migration12KeepsUnownedMessagesAndNotificationStateAcrossReopen() =
+        runBlocking {
+            database.close()
+            context.deleteDatabase(databaseName)
+            val schema =
+                InstrumentationRegistry
+                    .getInstrumentation()
+                    .context.assets
+                    .open("com.m57.hermescontrol.data.local.HermesDatabase/12.json")
+                    .bufferedReader()
+                    .use { JSONObject(it.readText()).getJSONObject("database") }
+            val file = context.getDatabasePath(databaseName)
+            file.parentFile?.mkdirs()
+            driver().open(file.absolutePath).use { db ->
+                val entities = schema.getJSONArray("entities")
+                for (i in 0 until entities.length()) {
+                    val entity = entities.getJSONObject(i)
+                    val table = entity.getString("tableName")
+
+                    fun create(item: JSONObject) {
+                        db.execSQL(item.getString("createSql").replace("\${TABLE_NAME}", table))
+                    }
+                    create(entity)
+                    val indices = entity.optJSONArray("indices") ?: continue
+                    for (j in 0 until indices.length()) create(indices.getJSONObject(j))
+                }
+                val setup = schema.getJSONArray("setupQueries")
+                for (i in 0 until setup.length()) db.execSQL(setup.getString(i))
+                db.execSQL(
+                    "INSERT INTO chat_messages (id, session_id, role, content, reasoning_text, timestamp, " +
+                        "tool_call_id, is_streaming, message_provenance, local_anchor_order, local_predecessor_id) " +
+                        "VALUES ('shared','session','USER','unsent','trace',12,'',0,'LOCAL_PENDING',7,'prior')",
+                )
+                db.execSQL("INSERT INTO notification_checkpoints VALUES ('a','b','c','cursor',12)")
+                db.execSQL("PRAGMA user_version = 12")
+            }
+            openDatabase()
+            assertFalse(database.chatMessageDao().sessionExists(scopeKey, "session"))
+            assertTrue(repository.loadMessages("session").isEmpty())
+            repository.persistMessage(restRow(1, 1).copy(id = "shared"), "session")
+            repository.clearMessagesForSession("session")
+            database.close()
+            openDatabase()
+            val row = requireNotNull(database.chatMessageDao().getMessage(legacy, "session", "shared"))
+            assertEquals("unsent", row.content)
+            assertEquals("trace", row.reasoningText)
+            assertEquals("LOCAL_PENDING", row.messageProvenance)
+            assertEquals(7L, row.localAnchorOrder)
+            assertEquals("prior", row.localPredecessorId)
+            database.close()
+            driver().open(file.absolutePath).use { db ->
+                db.prepare("SELECT cursor FROM notification_checkpoints WHERE scope_key = 'a'").use {
+                    assertTrue(it.step())
+                    assertEquals("cursor", it.getText(0))
+                }
+            }
+            assertPagingIndexUsed()
+        }
+
+    @Test
+    fun sameIdsStayIndependentAcrossOwnersAndReopen() =
+        runBlocking {
+            val owners =
+                listOf(
+                    owner,
+                    owner.copy(activeProfileId = "other"),
+                    owner.copy(connectionProfileId = "other"),
+                    owner.copy(baseUrl = "https://other.example.test"),
+                )
+            val local = ChatMessage(id = "pending", role = MessageRole.USER, content = "pending")
+            owners.forEachIndexed { index, scope ->
+                val repo = ChatPersistenceRepository(scope, database.chatMessageDao())
+                assertFalse(database.chatMessageDao().sessionExists(scope.persistentKey(), "session"))
+                repo.persistMessages(listOf(restRow(1, 1).copy(content = "answer-$index"), local), "session")
+                repo.persistMessage(local.copy(content = "edited-$index"), "session")
+            }
+            repository.persistMessage(local, "other")
+            repository.deleteMessage("session", local.id)
+            assertEquals("pending", repository.loadMessages("other").single().content)
+            repository.replaceCanonicalHistory("session", listOf(restRow(2, 2)))
+            assertEquals("answer-2", repository.loadMessages("session").single().content)
+            repository.clearMessagesForSession("session")
+            database.close()
+            openDatabase()
+            assertTrue(repository.loadMessages("session").isEmpty())
+            for (index in 1..owners.lastIndex) {
+                val repo = ChatPersistenceRepository(owners[index], database.chatMessageDao())
+                val latest = repo.loadPage("session", null, 1)
+                assertTrue(latest.hasOlder)
+                assertEquals("edited-$index", latest.messages.single().content)
+                val older = repo.loadPage("session", latest.cursor, 1)
+                assertFalse(older.hasOlder)
+                assertEquals("answer-$index", older.messages.single().content)
+            }
+        }
+
+    @Test
     fun migration8to9ValidatesRealSchemaAndPreservesRowsMetadataAndPaging() =
         runBlocking {
             val canonical =
                 listOf(9, 10, 100, 200).mapIndexed { index, id ->
-                    restRow(id, listOf(900L, 100L, 800L, 200L)[index]).toEntity("session").copy(
+                    restRow(id, listOf(900L, 100L, 800L, 200L)[index]).toEntity("session", legacy).copy(
                         reasoningText = "trace-$id",
                         toolName = "terminal",
                         toolCallId = "call-$id",
@@ -188,6 +289,7 @@ class ChatMessagePagingDeviceTest {
             val local =
                 listOf("ffffffff", "00000000", "aaaaaaaa").mapIndexed { index, prefix ->
                     ChatMessageEntity(
+                        scopeKey = legacy,
                         id = "$prefix-0000-4000-8000-000000000000",
                         sessionId = "local",
                         role = "USER",
@@ -203,6 +305,7 @@ class ChatMessagePagingDeviceTest {
                     "rest-session-9223372036854775808",
                 ).map {
                     ChatMessageEntity(
+                        scopeKey = legacy,
                         id = it,
                         sessionId = "session",
                         role = "USER",
@@ -215,7 +318,7 @@ class ChatMessagePagingDeviceTest {
             createVersion8(seeded)
             openDatabase()
             val dao = database.chatMessageDao()
-            val restored = dao.getMessagesForSession("session") + dao.getMessagesForSession("local")
+            val restored = dao.getMessagesForSession(legacy, "session") + dao.getMessagesForSession(legacy, "local")
             assertEquals(seeded.size, restored.size)
             seeded.forEach { original ->
                 val row = restored.single { it.id == original.id }
@@ -223,7 +326,10 @@ class ChatMessagePagingDeviceTest {
             }
             assertEquals(canonical.map { it.id }, restored.filter { it.sortGroup == 0 }.map { it.id })
             assertTrue(restored.filter { it.id in malformed.map { row -> row.id } }.all { it.sortGroup == 1 })
-            assertEquals(local.map { it.id }, dao.getMessagesForSession("local").map { it.id })
+            assertEquals(local.map { it.id }, dao.getMessagesForSession(legacy, "local").map { it.id })
+            assertTrue(repository.loadMessages("session").isEmpty())
+            // Seed independent owned copies to exercise paging and updates after the migration.
+            dao.upsertAll(restored.map { it.copy(scopeKey = scopeKey) })
             val first = repository.loadPage("session", null, 2)
             var cursor = first.cursor
             val pages = mutableListOf(first.messages)
@@ -257,7 +363,7 @@ class ChatMessagePagingDeviceTest {
             openDatabase()
             assertTrue(repository.loadPage("session", null, 1).messages.isEmpty())
             repository.persistMessage(restRow(100, 1L), "session")
-            assertEquals(100L, database.chatMessageDao().getMessage("rest-session-100")?.sortOrder)
+            assertEquals(100L, database.chatMessageDao().getMessage(scopeKey, "session", "rest-session-100")?.sortOrder)
             assertPagingIndexUsed()
         }
 
@@ -266,6 +372,7 @@ class ChatMessagePagingDeviceTest {
         runBlocking {
             val unsent =
                 ChatMessageEntity(
+                    scopeKey = legacy,
                     id = "pending-before-upgrade",
                     sessionId = "session",
                     role = "USER",
@@ -275,7 +382,7 @@ class ChatMessagePagingDeviceTest {
                 )
             createVersion9(listOf(unsent))
             openDatabase()
-            val restored = database.chatMessageDao().getMessage(unsent.id)!!
+            val restored = database.chatMessageDao().getMessage(legacy, unsent.sessionId, unsent.id)!!
             assertEquals("UNKNOWN", restored.messageProvenance)
             assertEquals(
                 com.m57.hermescontrol.ui.chat.MessageProvenance.UNKNOWN,
@@ -290,6 +397,7 @@ class ChatMessagePagingDeviceTest {
             val history =
                 listOf(
                     ChatMessageEntity(
+                        scopeKey = legacy,
                         id = "rest-session-10",
                         sessionId = "session",
                         role = "USER",
@@ -301,6 +409,7 @@ class ChatMessagePagingDeviceTest {
                         messageProvenance = "SERVER_CONFIRMED",
                     ),
                     ChatMessageEntity(
+                        scopeKey = legacy,
                         id = "legacy-command",
                         sessionId = "session",
                         role = "USER",
@@ -318,6 +427,7 @@ class ChatMessagePagingDeviceTest {
                         completionId = "completion-old",
                     ),
                     ChatMessageEntity(
+                        scopeKey = legacy,
                         id = "rest-other-3",
                         sessionId = "other",
                         role = "ASSISTANT",
@@ -327,6 +437,7 @@ class ChatMessagePagingDeviceTest {
                         sortOrder = 3L,
                     ),
                     ChatMessageEntity(
+                        scopeKey = legacy,
                         id = "legacy-feedback",
                         sessionId = "session",
                         role = "SYSTEM",
@@ -340,7 +451,7 @@ class ChatMessagePagingDeviceTest {
             // Generated Room validation runs on opening this encrypted v10 file.
             openDatabase()
             history.forEach { original ->
-                val migrated = database.chatMessageDao().getMessage(original.id)
+                val migrated = database.chatMessageDao().getMessage(legacy, original.sessionId, original.id)
                 assertEquals(original, migrated)
                 assertEquals(null, migrated?.localAnchorOrder)
                 assertEquals(null, migrated?.localPredecessorId)
@@ -367,18 +478,18 @@ class ChatMessagePagingDeviceTest {
             repository.persistMessage(feedback, "session")
             database.close()
             openDatabase()
-            val saved = database.chatMessageDao().getMessage(anchored.id)!!
+            val saved = database.chatMessageDao().getMessage(scopeKey, "session", anchored.id)!!
             assertEquals(10L, saved.localAnchorOrder)
             assertEquals("pending-prompt", saved.localPredecessorId)
             assertEquals(anchored.localAnchorOrder, saved.toUiModel().localAnchorOrder)
             assertEquals(anchored.localPredecessorId, saved.toUiModel().localPredecessorId)
-            val savedFeedback = database.chatMessageDao().getMessage(feedback.id)!!
+            val savedFeedback = database.chatMessageDao().getMessage(scopeKey, "session", feedback.id)!!
             assertEquals(10L, savedFeedback.localAnchorOrder)
             assertEquals(anchored.id, savedFeedback.localPredecessorId)
             val restored = mergeCachedTranscriptPage(repository.loadPage("session", null, 20).messages, emptyList())
             assertTrue(restored.any { it.id == anchored.id && it.localAnchorOrder == 10L })
             assertTrue(restored.any { it.id == feedback.id && it.localPredecessorId == anchored.id })
-            history.forEach { assertEquals(it, database.chatMessageDao().getMessage(it.id)) }
+            history.forEach { assertEquals(it, database.chatMessageDao().getMessage(legacy, it.sessionId, it.id)) }
         }
 
     @Test
@@ -445,7 +556,7 @@ class ChatMessagePagingDeviceTest {
                     .databaseBuilder(context, HermesDatabase::class.java, testDbName)
                     .setDriver(interceptedDriver)
                     .build()
-            val testRepo = ChatPersistenceRepository(testDb.chatMessageDao())
+            val testRepo = ChatPersistenceRepository(owner, testDb.chatMessageDao())
 
             try {
                 val initialRows =
@@ -521,7 +632,7 @@ class ChatMessagePagingDeviceTest {
                     .databaseBuilder(context, HermesDatabase::class.java, testDbName)
                     .setDriver(interceptedDriver)
                     .build()
-            val testRepo = ChatPersistenceRepository(testDb.chatMessageDao())
+            val testRepo = ChatPersistenceRepository(owner, testDb.chatMessageDao())
 
             try {
                 val targetId = "concurrent-msg-1"
@@ -811,11 +922,15 @@ class ChatMessagePagingDeviceTest {
             for (bound in listOf("", "AND (sort_group, sort_order, id) < (1, 100, 'cursor')")) {
                 connection
                     .prepare(
-                        "EXPLAIN QUERY PLAN SELECT * FROM chat_messages WHERE session_id = 'session' $bound " +
+                        "EXPLAIN QUERY PLAN SELECT * FROM chat_messages " +
+                            "WHERE scope_key = 'key' AND session_id = 'session' $bound " +
                             "ORDER BY sort_group DESC, sort_order DESC, id DESC LIMIT 151",
                     ).use { query ->
                         val plan = buildList { while (query.step()) add(query.getText(3)) }.joinToString(" ")
-                        assertTrue(plan, plan.contains("index_chat_messages_session_id_sort_group_sort_order_id"))
+                        assertTrue(
+                            plan,
+                            plan.contains("index_chat_messages_scope_key_session_id_sort_group_sort_order_id"),
+                        )
                         assertFalse(plan, plan.contains("TEMP B-TREE", ignoreCase = true))
                     }
             }

@@ -1,6 +1,9 @@
 package com.m57.hermescontrol.ui.chat.fakes
 
+import com.m57.hermescontrol.data.local.DataScope
 import com.m57.hermescontrol.ui.chat.ChatPersistenceRepository
+
+internal val TEST_OWNER = DataScope("local", "https://example.test", "main")
 
 /**
  * In-memory [ChatPersistenceRepository] for tests.
@@ -17,7 +20,12 @@ import com.m57.hermescontrol.ui.chat.ChatPersistenceRepository
  */
 class FakeChatPersistenceRepository(
     val dao: FakeChatMessageDao = FakeChatMessageDao(),
-) : ChatPersistenceRepository(dao) {
+) : ChatPersistenceRepository(TEST_OWNER, dao),
+    ChatPersistenceRepository.Factory {
+    // Older VM fixtures leave AuthManager unstubbed. Keep their synthetic owner local to this fake.
+    override fun forScope(owner: DataScope?): ChatPersistenceRepository =
+        if (owner == null || owner == TEST_OWNER) this else ChatPersistenceRepository(owner, dao)
+
     /** Clear all stored messages. */
     fun clear() = dao.clear()
 }

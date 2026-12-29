@@ -4,6 +4,7 @@ import com.m57.hermescontrol.data.local.toEntity
 import com.m57.hermescontrol.data.local.toUiModel
 import com.m57.hermescontrol.data.model.AttachmentSource
 import com.m57.hermescontrol.data.model.SessionMessage
+import com.m57.hermescontrol.ui.chat.fakes.TEST_OWNER
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -62,7 +63,7 @@ class UserImageHydrationTest {
         // #1459: a confirmed gateway image replaces the optimistic local file source.
         assertEquals(remote.attachments, merged.attachments)
         assertEquals(local.id, merged.id)
-        val cached = merged.toEntity(session).toUiModel()
+        val cached = merged.toEntity(session, TEST_OWNER.persistentKey()).toUiModel()
         val restored =
             cached.copy(
                 isHistoricalCache = true,
@@ -194,7 +195,7 @@ class UserImageHydrationTest {
     fun roomRoundTripKeepsReferencesForGatewayReconstruction() {
         val content = "caption\n@image:/image.png"
         val message = ChatMessage(id = "cached", role = MessageRole.USER, content = content)
-        val restored = message.toEntity("session-1").toUiModel()
+        val restored = message.toEntity("session-1", TEST_OWNER.persistentKey()).toUiModel()
         assertEquals(content, restored.content)
         val attachments = userImageAttachments(restored.content) { "https://current-gateway.test$it" }
         assertEquals("https://current-gateway.test/image.png", attachments.single().gatewayUrl)
@@ -535,7 +536,7 @@ class UserImageHydrationTest {
         assertFalse(merged.content.contains("[Image attached at:"))
 
         // Room cache roundtrip re-derives the gateway attachment cleanly and stays idempotent.
-        val cached = merged.toEntity("session-auth").toUiModel()
+        val cached = merged.toEntity("session-auth", TEST_OWNER.persistentKey()).toUiModel()
         val restored =
             cached.copy(
                 isHistoricalCache = true,

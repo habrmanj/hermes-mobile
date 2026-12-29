@@ -15,6 +15,7 @@ import com.m57.hermescontrol.data.ws.WsEvent
 import com.m57.hermescontrol.data.ws.WsMethods
 import com.m57.hermescontrol.ui.chat.fakes.FakeChatPersistenceRepository
 import com.m57.hermescontrol.ui.chat.fakes.FakeSlashUsageStore
+import com.m57.hermescontrol.ui.chat.fakes.TEST_OWNER
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -452,7 +453,7 @@ class ChatCompressRpcTest {
                 vm.uiState.value.messages
                     .any { it.id == pending.id },
             )
-            val stored = requireNotNull(fakeRepo.dao.getMessage(alias.id))
+            val stored = requireNotNull(fakeRepo.dao.getMessage(TEST_OWNER.persistentKey(), sessionId, alias.id))
             assertEquals("Old prompt", stored.content)
             assertEquals(alias.restId, stored.restId)
             assertEquals("COMPRESSED_ALIAS", stored.messageProvenance)

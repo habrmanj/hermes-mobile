@@ -18,7 +18,7 @@ import java.io.File
         NotificationDeliveryEntity::class,
         NotificationCheckpointEntity::class,
     ],
-    version = 12,
+    version = 13,
     exportSchema = true,
 )
 abstract class HermesDatabase : RoomDatabase() {
@@ -174,6 +174,40 @@ abstract class HermesDatabase : RoomDatabase() {
                 }
             }
 
+        // v12 has no reliable owner. Keep every row under a reserved key that no
+        // DataScope.persistentKey() can produce, including unsent and local-only messages.
+        val MIGRATION_12_13: Migration =
+            object : Migration(12, 13) {
+                override suspend fun migrate(connection: SQLiteConnection) {
+                    connection.execSQL(
+                        """CREATE TABLE chat_messages_new (
+                            id TEXT NOT NULL, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+                            reasoning_text TEXT NOT NULL, timestamp INTEGER NOT NULL, tool_name TEXT,
+                            tool_call_id TEXT NOT NULL, tool_status TEXT, is_streaming INTEGER NOT NULL,
+                            display_kind TEXT, token_count INTEGER, tps REAL, completion_id TEXT, rest_id TEXT,
+                            sort_group INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0,
+                            message_provenance TEXT NOT NULL DEFAULT 'UNKNOWN', local_anchor_order INTEGER,
+                            local_predecessor_id TEXT, scope_key TEXT NOT NULL,
+                            PRIMARY KEY(scope_key, session_id, id)
+                        )""",
+                    )
+                    // Earlier ALTER TABLE migrations can leave the columns in a different physical order.
+                    val columns =
+                        "rowid, id, session_id, role, content, reasoning_text, timestamp, tool_name, tool_call_id, " +
+                            "tool_status, is_streaming, display_kind, token_count, tps, completion_id, rest_id, " +
+                            "sort_group, sort_order, message_provenance, local_anchor_order, local_predecessor_id"
+                    connection.execSQL(
+                        "INSERT INTO chat_messages_new ($columns, scope_key) SELECT $columns, '' FROM chat_messages",
+                    )
+                    connection.execSQL("DROP TABLE chat_messages")
+                    connection.execSQL("ALTER TABLE chat_messages_new RENAME TO chat_messages")
+                    connection.execSQL(
+                        "CREATE INDEX index_chat_messages_scope_key_session_id_sort_group_sort_order_id " +
+                            "ON chat_messages (scope_key, session_id, sort_group, sort_order, id)",
+                    )
+                }
+            }
+
         suspend fun get(context: Context): HermesDatabase =
             withContext(Dispatchers.IO) {
                 instance?.let { return@withContext it }
@@ -218,6 +252,7 @@ abstract class HermesDatabase : RoomDatabase() {
                             MIGRATION_9_10,
                             MIGRATION_10_11,
                             MIGRATION_11_12,
+                            MIGRATION_12_13,
                         ).fallbackToDestructiveMigration(false)
                         .build()
                         .also { instance = it }
@@ -232,7 +267,7 @@ abstract class HermesDatabase : RoomDatabase() {
          */
         suspend fun verifyOpen(context: Context) {
             try {
-                get(context).chatMessageDao().sessionExists("")
+                get(context).chatMessageDao().verifyOpen()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: DatabaseUnavailableException) {
