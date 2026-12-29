@@ -132,6 +132,7 @@ class GptLiveWebRtcTransport(
     private val json = Json { ignoreUnknownKeys = true }
     private val stateLock = Any()
     private val finalized = AtomicBoolean(false)
+    private var cleanup: CompletableDeferred<Unit>? = null
     private val hangingUp = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
     private val eventCounter = AtomicInteger(0)
@@ -178,7 +179,7 @@ class GptLiveWebRtcTransport(
         val bridge =
             synchronized(stateLock) {
                 if (finalized.get() || hangingUp.get()) return
-                check(peer == null) { "GPT-Live session already started" }
+                check(peer == null && cleanup == null) { "GPT-Live session already started" }
                 peerFactory().also { peer = it }
             }
         bridge.attach(
@@ -517,19 +518,29 @@ class GptLiveWebRtcTransport(
         closeTimerJob?.cancel()
         closeTimerJob = null
         triggerReleaseOnce()
-        disposePeer {
-            coroutineScope.launch { handlers.onClosed(reason, usageSeconds) }
+        val disposed = disposePeer()
+        coroutineScope.launch {
+            disposed.await()
+            handlers.onClosed(reason, usageSeconds)
         }
     }
 
-    private fun disposePeer(afterClose: () -> Unit = {}) {
-        val bridge = synchronized(stateLock) { peer.also { peer = null } }
-        // #2085: disposing the factory from its own signaling callback destroys the thread's mutex
-        // before WebRTC returns to its event loop. Native cleanup must also survive scope cancellation.
+    private fun disposePeer(): CompletableDeferred<Unit> {
+        val done = CompletableDeferred<Unit>()
+        val bridge =
+            synchronized(stateLock) {
+                // A failed start and a subsequent close share the same native teardown.
+                cleanup?.let { return it }
+                cleanup = done
+                peer.also { peer = null }
+            }
+        // #2085: the callback must return before WebRTC can destroy its signaling thread.
+        // Cleanup must survive cancellation of the call scope.
         Dispatchers.IO.asExecutor().execute {
             runCatching { bridge?.close() }
-            afterClose()
+            done.complete(Unit)
         }
+        return done
     }
 
     private fun nextEventId(prefix: String): String = "${prefix}_${eventCounter.incrementAndGet()}"

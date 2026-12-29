@@ -22,7 +22,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class GptLiveWebRtcTransportTest {
@@ -213,6 +216,46 @@ class GptLiveWebRtcTransportTest {
             call.peer.emitDisconnected()
 
             assertEquals(1, call.peer.closeThreads.size)
+        }
+
+    @Test
+    fun failedStartAndCloseShareNativeDisposalBeforeReportingClosed() =
+        runBlocking {
+            val started = CountDownLatch(1)
+            val unblock = CountDownLatch(1)
+            val disposals = AtomicInteger()
+            val bridge =
+                object : WebRtcPeerBridge by FakeWebRtcPeerBridge("v=0", true) {
+                    override fun close() {
+                        disposals.incrementAndGet()
+                        started.countDown()
+                        unblock.await(5, TimeUnit.SECONDS)
+                    }
+                }
+            val events = RecordingHandlers()
+            val call =
+                GptLiveWebRtcTransport(
+                    scope = openingScope,
+                    createSession = { _, _ -> throw IOException("session unavailable") },
+                    releaseSession = { _, _, _ -> error("no release id") },
+                    peerFactory = { bridge },
+                    handlers = events,
+                    coroutineScope = this,
+                )
+            try {
+                assertTrue(runCatching { call.start(emptyList()) }.exceptionOrNull() is IOException)
+                assertTrue(started.await(3, TimeUnit.SECONDS))
+                call.close()
+                kotlinx.coroutines.yield()
+                assertTrue(events.closed.isEmpty())
+            } finally {
+                unblock.countDown()
+            }
+            kotlinx.coroutines.withTimeout(3_000) {
+                while (events.closed.isEmpty()) kotlinx.coroutines.delay(10)
+            }
+            assertEquals(1, disposals.get())
+            assertEquals("close_requested", events.closed.single().first)
         }
 
     private inner class TestCall(
