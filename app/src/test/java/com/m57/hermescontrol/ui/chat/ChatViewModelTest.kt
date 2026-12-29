@@ -64,6 +64,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -1173,6 +1174,163 @@ class ChatViewModelTest {
         )
 
     // ── Slash command tests ──────────────────────────────────────────────────
+
+    @Test
+    fun firstLiveVoiceTaskMintsOnceAndSubmitsOnlyToTheBoundRuntime() =
+        runTest(testDispatcher) {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+            assertTrue(vm.uiState.value.isDraftSession)
+            val submitted = mutableListOf<String>()
+            every {
+                HermesWsClient.sendMessage(
+                    sessionId = capture(submitted),
+                    text = "Check the time",
+                    onSent = null,
+                    queued = false,
+                    surface = com.m57.hermescontrol.data.ws.contract.VOICE_LIVE_SURFACE,
+                    voiceContext = "spoken context",
+                    voiceTurn = true,
+                )
+            } returns "voice-1"
+            val result = async { vm.submitVoiceLiveDelegationPrompt("Check the time", "spoken context", 0L) }
+            runCurrent()
+            val create = sentRequestMethods.single { it.first == WsMethods.SESSION_CREATE }
+            assertTrue(submitted.isEmpty())
+            val response =
+                WsEvent.RpcResult(
+                    create.second,
+                    mapOf("session_id" to "runtime", "stored_session_id" to "stored"),
+                )
+            mockEventsFlow.emit(response)
+            advanceUntilIdle()
+            assertTrue(result.await().accepted)
+            assertEquals("stored", vm.uiState.value.currentSessionId)
+            assertEquals(listOf("runtime"), submitted)
+            assertEquals(
+                1,
+                vm.uiState.value.messages
+                    .count { it.content == "Check the time" },
+            )
+            assertEquals(1, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
+        }
+
+    @Test
+    fun voiceTaskNeverFollowsALateCreateIntoAnotherChat() =
+        runTest(testDispatcher) {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+            val result = async { vm.submitVoiceLiveDelegationPrompt("Check the time", null, 0L) }
+            runCurrent()
+            val create = sentRequestMethods.single { it.first == WsMethods.SESSION_CREATE }
+            vm.switchSession("other")
+            mockEventsFlow.emit(WsEvent.RpcResult(create.second, mapOf("session_id" to "old")))
+            advanceUntilIdle()
+            assertFalse(result.await().accepted)
+            assertEquals("other", vm.uiState.value.currentSessionId)
+            assertFalse(
+                vm.uiState.value.messages
+                    .any { it.content == "Check the time" },
+            )
+            verify(exactly = 0) {
+                HermesWsClient.sendMessage(
+                    any(),
+                    "Check the time",
+                    any(),
+                    any(),
+                    surface = any(),
+                    voiceContext = any(),
+                    voiceTurn = true,
+                )
+            }
+        }
+
+    @Test
+    fun failedVoiceCreateLeavesDraftReusableWithoutReplayingTheOldRequest() =
+        runTest(testDispatcher) {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+            val result = async { vm.submitVoiceLiveDelegationPrompt("old request", null, 0L) }
+            runCurrent()
+            val create = sentRequestMethods.single { it.first == WsMethods.SESSION_CREATE }
+            mockEventsFlow.emit(WsEvent.RpcError(create.second, JsonRpcError(4000, "Cannot create session")))
+            runCurrent()
+            assertTrue(result.isCompleted)
+            assertFalse(result.await().accepted)
+            assertTrue(vm.uiState.value.isDraftSession)
+            vm.mintDraftSession()
+            runCurrent()
+            val later = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }
+            mockEventsFlow.emit(WsEvent.RpcResult(later.second, mapOf("session_id" to "later")))
+            advanceUntilIdle()
+            assertEquals("later", vm.uiState.value.currentSessionId)
+            assertFalse(
+                vm.uiState.value.messages
+                    .any { it.content == "old request" },
+            )
+            verify(exactly = 0) {
+                HermesWsClient.sendMessage(
+                    any(),
+                    "old request",
+                    any(),
+                    any(),
+                    surface = any(),
+                    voiceContext = any(),
+                    voiceTurn = true,
+                )
+            }
+        }
+
+    @Test
+    fun voiceTaskJoinsAnExistingMintAndUsesAuthoritySubmissionId() =
+        runTest(testDispatcher) {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+            every { HermesWsClient.sessionAuthority } returns true
+            val ids = mutableListOf<String>()
+            every {
+                HermesWsClient.sendMessage(
+                    sessionId = "active",
+                    text = "Task",
+                    onSent = null,
+                    queued = false,
+                    submissionId = capture(ids),
+                    surface = com.m57.hermescontrol.data.ws.contract.VOICE_LIVE_SURFACE,
+                    voiceContext = null,
+                    voiceTurn = true,
+                )
+            } returns "voice-1"
+            vm.mintDraftSession()
+            val result = async { vm.submitVoiceLiveDelegationPrompt("Task", null, 0L) }
+            runCurrent()
+            val create = sentRequestMethods.single { it.first == WsMethods.SESSION_CREATE }
+            mockEventsFlow.emit(
+                WsEvent.RpcResult(
+                    create.second,
+                    mapOf("session_id" to "active", "stored_session_id" to "stored", "authority_epoch" to 3),
+                ),
+            )
+            advanceUntilIdle()
+            assertTrue(result.await().accepted)
+            assertEquals(
+                vm.uiState.value.messages
+                    .single { it.content == "Task" }
+                    .id,
+                ids.single(),
+            )
+        }
 
     @Test
     fun blockedCommand_feedbackCannotPersistAheadOfVisibleCommand() =
