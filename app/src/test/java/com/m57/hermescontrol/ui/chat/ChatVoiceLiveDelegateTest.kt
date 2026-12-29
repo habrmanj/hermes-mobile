@@ -133,6 +133,36 @@ class ChatVoiceLiveDelegateTest {
         }
 
     @Test
+    fun `late close from the previous call cannot hang up the next call`() =
+        runTest {
+            val transport = FakeVoiceLiveTransport()
+            val service = FakeServiceController()
+            val delegate =
+                buildDelegate(
+                    testScope = this,
+                    fetchStatus = { NetworkResult.Success(geminiAvailableStatus()) },
+                    transport = transport,
+                    serviceController = service,
+                )
+            delegate.startCall(VoiceLiveMode.GPT_LIVE)
+            advanceUntilIdle()
+            val previous = checkNotNull(transport.handlers)
+            delegate.endCall()
+            delegate.startCall(VoiceLiveMode.GPT_LIVE)
+            advanceUntilIdle()
+
+            previous.onClosed("close_requested")
+            advanceUntilIdle()
+            assertEquals(VoiceLivePhase.LISTENING, delegate.uiState.value.phase)
+            assertTrue(service.running)
+
+            checkNotNull(transport.handlers).onClosed("connection_lost")
+            advanceUntilIdle()
+            assertEquals(VoiceLivePhase.IDLE, delegate.uiState.value.phase)
+            assertFalse(service.running)
+        }
+
+    @Test
     fun `delegation submits voice-live prompt, forwards tool notes and reply sentences, and returns to Listening`() =
         runTest {
             val transport = FakeVoiceLiveTransport()

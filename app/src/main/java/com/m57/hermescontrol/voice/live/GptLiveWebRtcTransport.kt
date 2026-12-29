@@ -12,7 +12,9 @@ import com.m57.hermescontrol.data.remote.NetworkResult
 import com.m57.hermescontrol.data.repository.VoiceLiveRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -130,6 +132,7 @@ class GptLiveWebRtcTransport(
     private val json = Json { ignoreUnknownKeys = true }
     private val stateLock = Any()
     private val finalized = AtomicBoolean(false)
+    private var cleanup: CompletableDeferred<Unit>? = null
     private val hangingUp = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
     private val eventCounter = AtomicInteger(0)
@@ -159,6 +162,8 @@ class GptLiveWebRtcTransport(
     override var activeDelegationId: String? = null
 
     private var heldNote: Pair<String?, String>? = null
+
+    @Volatile
     private var closeTimerJob: Job? = null
     private val transcript = ArrayList<LiveTranscriptFragment>()
 
@@ -171,9 +176,12 @@ class GptLiveWebRtcTransport(
     }
 
     override suspend fun start(history: List<VoiceLiveHistoryMessage>) {
-        check(peer == null) { "GPT-Live session already started" }
-        val bridge = peerFactory()
-        peer = bridge
+        val bridge =
+            synchronized(stateLock) {
+                if (finalized.get() || hangingUp.get()) return
+                check(peer == null && cleanup == null) { "GPT-Live session already started" }
+                peerFactory().also { peer = it }
+            }
         bridge.attach(
             object : WebRtcPeerListener {
                 override fun onDataChannelOpen() {
@@ -209,10 +217,7 @@ class GptLiveWebRtcTransport(
         try {
             // Preserve SDP offer byte-for-byte including trailing CRLF.
             val offerSdp = bridge.createOfferAndSetLocal(iceGatherTimeoutMs)
-            if (finalized.get() || hangingUp.get()) {
-                bridge.close()
-                return
-            }
+            if (finalized.get() || hangingUp.get()) return
 
             val result =
                 createSession(
@@ -234,7 +239,6 @@ class GptLiveWebRtcTransport(
 
             if (finalized.get() || hangingUp.get()) {
                 triggerReleaseOnce()
-                bridge.close()
                 return
             }
 
@@ -251,8 +255,7 @@ class GptLiveWebRtcTransport(
             bridge.setRemoteAnswer(answerSdp)
         } catch (e: Exception) {
             triggerReleaseOnce()
-            bridge.close()
-            if (peer === bridge) peer = null
+            disposePeer()
             if (finalized.get()) return
             throw e
         }
@@ -341,12 +344,11 @@ class GptLiveWebRtcTransport(
             finish("close_requested", null)
             return
         }
-        closeTimerJob?.cancel()
-        closeTimerJob =
-            coroutineScope.launch {
-                delay(closeTimeoutMs)
-                finish("close_requested", null)
-            }
+        val timer = coroutineScope.launch { delay(closeTimeoutMs) }
+        closeTimerJob = timer
+        // A cancelled owner must not strand the peer while waiting for session.closed.
+        timer.invokeOnCompletion { finish("close_requested", null) }
+        if (finalized.get()) timer.cancel()
     }
 
     private fun handleServerEvent(raw: String) {
@@ -516,10 +518,29 @@ class GptLiveWebRtcTransport(
         closeTimerJob?.cancel()
         closeTimerJob = null
         triggerReleaseOnce()
-        val bridge = peer
-        peer = null
-        runCatching { bridge?.close() }
-        handlers.onClosed(reason, usageSeconds)
+        val disposed = disposePeer()
+        coroutineScope.launch {
+            disposed.await()
+            handlers.onClosed(reason, usageSeconds)
+        }
+    }
+
+    private fun disposePeer(): CompletableDeferred<Unit> {
+        val done = CompletableDeferred<Unit>()
+        val bridge =
+            synchronized(stateLock) {
+                // A failed start and a subsequent close share the same native teardown.
+                cleanup?.let { return it }
+                cleanup = done
+                peer.also { peer = null }
+            }
+        // #2085: the callback must return before WebRTC can destroy its signaling thread.
+        // Cleanup must survive cancellation of the call scope.
+        Dispatchers.IO.asExecutor().execute {
+            runCatching { bridge?.close() }
+            done.complete(Unit)
+        }
+        return done
     }
 
     private fun nextEventId(prefix: String): String = "${prefix}_${eventCounter.incrementAndGet()}"

@@ -117,6 +117,9 @@ class ChatVoiceLiveDelegate(
     private var activeTransport: VoiceLiveTransport? = null
 
     @Volatile
+    private var activeHandlers: VoiceLiveHandlers? = null
+
+    @Volatile
     private var activeAudioRouter: CallAudioRouter? = null
 
     @Volatile
@@ -241,6 +244,7 @@ class ChatVoiceLiveDelegate(
         callHistory = if (engine == VoiceLiveMode.GPT_LIVE) GptLiveHistory(appendSpokenLine) else null
         val handlers = buildHandlers(callHistory)
         val transport = transportFactory.create(engine, scope, handlers, coroutineScope)
+        activeHandlers = handlers
         activeTransport = transport
 
         startJob?.cancel()
@@ -446,7 +450,8 @@ class ChatVoiceLiveDelegate(
                 reason: String,
                 usageSeconds: Long?,
             ) {
-                if (activeTransport != null) {
+                // A previous call may finish its asynchronous WebRTC teardown after redial.
+                if (activeHandlers === this) {
                     teardownResources(keepError = null, engine = null)
                 }
             }
@@ -573,6 +578,7 @@ class ChatVoiceLiveDelegate(
         audioRouteJob = null
 
         val transport = activeTransport
+        activeHandlers = null
         val history = callHistory
         callHistory = null
         activeTransport = null
