@@ -459,7 +459,7 @@ class ChatVoiceLiveDelegate(
             override fun onTranscript(fragment: LiveTranscriptFragment) {
                 if (history !== callHistory) return
                 history?.record(fragment)
-                val text = fragment.text.trim()
+                val text = fragment.text
                 if (text.isEmpty()) return
                 _uiState.update { state ->
                     val updated = appendCaption(state.captions, fragment, text)
@@ -537,17 +537,20 @@ class ChatVoiceLiveDelegate(
             if (last != null &&
                 last.speaker == fragment.speaker &&
                 !last.isProvisional &&
-                (fragment.item == null || last.itemId == fragment.item)
+                last.itemId == fragment.item &&
+                last.utterance == fragment.utterance
             ) {
-                val sep = if (last.text.endsWith(" ") || text.startsWith(" ")) "" else " "
-                existing.dropLast(1) + last.copy(text = (last.text + sep + text).trim())
+                // Transport deltas already carry whitespace, including standalone spaces inside a word stream.
+                existing.dropLast(1) + last.copy(text = last.text + text)
             } else {
+                if (text.isBlank()) return existing
                 existing +
                     VoiceLiveCaption(
                         id = "cap_${captionCounter.incrementAndGet()}",
                         speaker = fragment.speaker,
-                        text = text,
+                        text = text.trimStart(),
                         itemId = fragment.item,
+                        utterance = fragment.utterance,
                     )
             }
         return if (merged.size > MAX_CAPTIONS) merged.takeLast(MAX_CAPTIONS) else merged
