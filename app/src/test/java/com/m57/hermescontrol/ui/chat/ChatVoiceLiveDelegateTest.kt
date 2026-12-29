@@ -204,6 +204,67 @@ class ChatVoiceLiveDelegateTest {
         }
 
     @Test
+    fun captionDeltasPreserveWordBoundariesWithoutChangingTheDelegatedPrompt() =
+        runTest {
+            val transport = FakeVoiceLiveTransport()
+            val submitted = mutableListOf<String>()
+            val delegate =
+                buildDelegate(
+                    testScope = this,
+                    fetchStatus = { NetworkResult.Success(geminiAvailableStatus()) },
+                    transport = transport,
+                    submitPrompt = { prompt, _, _ ->
+                        submitted += prompt
+                        VoiceLiveSubmitResult(accepted = true)
+                    },
+                )
+            delegate.startCall(VoiceLiveMode.GPT_LIVE)
+            advanceUntilIdle()
+            val events = checkNotNull(transport.handlers)
+            val question =
+                listOf("D", "obr", "ý", " ", "den", "!").mapIndexed { i, text ->
+                    LiveTranscriptFragment(LiveSpeaker.USER, text, i.toLong(), i + 1L)
+                }
+            question.forEach(events::onTranscript)
+            events.onDelegation("task", question)
+            assertEquals(listOf("Dobrý den!"), submitted)
+            assertEquals(
+                "Dobrý den!",
+                delegate.uiState.value.captions
+                    .single()
+                    .text,
+            )
+
+            fun reply(
+                text: String,
+                item: String,
+            ) {
+                events.onTranscript(LiveTranscriptFragment(LiveSpeaker.ASSISTANT, text, 10, 20, item = item))
+            }
+            reply("Těší ", "a")
+            reply("mě", "a")
+            reply(", jak", "a")
+            reply(" se máte", "a")
+            reply("?", "a")
+            reply("Next", "b")
+            assertEquals(
+                listOf("Dobrý den!", "Těší mě, jak se máte?", "Next"),
+                delegate.uiState.value.captions
+                    .map { it.text },
+            )
+            events.onTranscriptCut("a", "Těší mě")
+            events.onTranscriptCut("b", "")
+            events.onTranscript(question.first().copy(text = "Ano.", utterance = 1))
+            events.onTranscript(question.first().copy(text = "Díky.", utterance = 2))
+            assertEquals(
+                listOf("Dobrý den!", "Těší mě", "Ano.", "Díky."),
+                delegate.uiState.value.captions
+                    .map { it.text },
+            )
+            delegate.endCall()
+        }
+
+    @Test
     fun `voiceStopped result closes call cleanly`() =
         runTest {
             val transport = FakeVoiceLiveTransport()

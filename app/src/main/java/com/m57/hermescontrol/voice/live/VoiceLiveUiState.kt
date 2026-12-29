@@ -20,6 +20,7 @@ data class VoiceLiveCaption(
     val text: String,
     val itemId: String? = null,
     val isProvisional: Boolean = false,
+    val utterance: Int? = null,
 )
 
 /**
