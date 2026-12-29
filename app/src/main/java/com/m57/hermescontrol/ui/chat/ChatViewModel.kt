@@ -156,6 +156,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -165,6 +166,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -781,12 +783,31 @@ class ChatViewModel(
         return out.toList()
     }
 
-    private suspend fun submitVoiceLiveDelegationPrompt(
+    internal suspend fun submitVoiceLiveDelegationPrompt(
         prompt: String,
         voiceContext: String?,
-        @Suppress("UNUSED_PARAMETER") generation: Long,
+        generation: Long,
     ): VoiceLiveSubmitResult {
-        val sessionId = runtimeSessionId ?: _uiState.value.currentSessionId ?: return VoiceLiveSubmitResult(false)
+        val opening = _uiState.value
+        val owner = opening.composerScope
+        val chatGeneration = sessionGeneration
+
+        fun current(): Boolean =
+            generation == voiceLiveDelegate.currentDelegationGeneration &&
+                chatGeneration == sessionGeneration && owner == AuthManager.currentDataScope()
+
+        if (!current() || opening.isReadOnlyTranscript) return VoiceLiveSubmitResult(false)
+        // The assist gesture and the in-chat button can both start a call in a local draft.
+        // Reuse the draft settings and any pending create. Only the voice path submits this turn.
+        if (draftSession) mintDraftSession()
+        if (conversation is ActiveConversation.Minting) {
+            val bound =
+                withTimeoutOrNull(30_000L) {
+                    _uiState.first { it.isSessionReady || it.isDraftSession || !current() || it.resumeError != null }
+                }
+            if (bound?.isSessionReady != true || !current()) return VoiceLiveSubmitResult(false)
+        }
+        val sessionId = runtimeSessionId ?: return VoiceLiveSubmitResult(false)
         val userMessage =
             ChatMessage(
                 role = MessageRole.USER,
@@ -2930,6 +2951,8 @@ class ChatViewModel(
                 val resultMap = result as? Map<String, Any?>
                 val runtimeId = (resultMap?.get("session_id") as? String)?.takeIf { it.isNotBlank() }
                 if (runtimeId == null) {
+                    restorePendingInitialPrompt(null)
+                    reopenDraftAfterFailedCreate()
                     _uiState.update {
                         it.copy(isLoading = false, resumeError = "Invalid session creation response")
                     }
