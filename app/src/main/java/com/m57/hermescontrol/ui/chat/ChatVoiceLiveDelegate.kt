@@ -527,6 +527,9 @@ class ChatVoiceLiveDelegate(
             }
         }
 
+    private fun VoiceLiveCaption.matches(fragment: LiveTranscriptFragment): Boolean =
+        speaker == fragment.speaker && itemId == fragment.item && utterance == fragment.utterance
+
     private fun appendCaption(
         existing: List<VoiceLiveCaption>,
         fragment: LiveTranscriptFragment,
@@ -534,12 +537,7 @@ class ChatVoiceLiveDelegate(
     ): List<VoiceLiveCaption> {
         val last = existing.lastOrNull()
         val merged =
-            if (last != null &&
-                last.speaker == fragment.speaker &&
-                !last.isProvisional &&
-                last.itemId == fragment.item &&
-                last.utterance == fragment.utterance
-            ) {
+            if (last != null && !last.isProvisional && last.matches(fragment)) {
                 // Transport deltas already carry whitespace, including standalone spaces inside a word stream.
                 existing.dropLast(1) + last.copy(text = last.text + text)
             } else {

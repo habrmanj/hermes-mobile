@@ -8640,7 +8640,6 @@ class ChatViewModel(
             withContext(historyDispatcher) { history?.loadPage(sessionId, before, MESSAGE_PAGE_SIZE) }
                 ?: ChatPersistenceRepository.Page(emptyList(), null, false)
         val valid = { isCurrent() && cacheCursor == before }
-        if (!valid()) return false
         mergeHistoryPage(valid, cached = true) {
             // #1432: Room retains host references, not connection-bound download URLs.
             page.messages.map { message ->
