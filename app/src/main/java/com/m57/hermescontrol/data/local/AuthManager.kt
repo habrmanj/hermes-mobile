@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import androidx.annotation.VisibleForTesting
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKeys
+import com.m57.hermescontrol.assistant.AssistantLaunchMode
 import com.m57.hermescontrol.data.config.ConnectionProfile
 import com.m57.hermescontrol.data.config.ServerStore
 import com.m57.hermescontrol.data.config.ServerStoreMigration
@@ -1027,6 +1028,12 @@ object AuthManager {
         serverStore.update { it.copy(voiceInputMode = mode) }
     }
 
+    fun getAssistantLaunchMode(): AssistantLaunchMode = serverStore.getLatestState().assistantLaunchMode
+
+    fun setAssistantLaunchMode(mode: AssistantLaunchMode) {
+        serverStore.update { it.copy(assistantLaunchMode = mode) }
+    }
+
     fun getTtsMode(): TtsMode = serverStore.getLatestState().ttsMode
 
     fun setTtsMode(mode: TtsMode) {
@@ -1115,6 +1122,18 @@ object AuthManager {
     }
 
     fun isNotifySessionCompletions(): Boolean = serverStore.getLatestState().notifySessionCompletions
+
+    fun isNotifySubagentCompletions(): Boolean = serverStore.getLatestState().notifySubagentCompletions
+
+    fun setNotifySubagentCompletions(enabled: Boolean) {
+        serverStore.update { it.copy(notifySubagentCompletions = enabled) }
+    }
+
+    fun isNotifySessionPushOnly(): Boolean = serverStore.getLatestState().notifySessionPushOnly
+
+    fun setNotifySessionPushOnly(enabled: Boolean) {
+        serverStore.update { it.copy(notifySessionPushOnly = enabled) }
+    }
 
     fun isNotifyKanbanAlerts(): Boolean = serverStore.getLatestState().notifyKanbanAlerts
 

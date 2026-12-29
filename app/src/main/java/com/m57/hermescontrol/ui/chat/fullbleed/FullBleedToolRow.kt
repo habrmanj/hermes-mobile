@@ -7,7 +7,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.m57.hermescontrol.data.model.DelegationOutcome
 import com.m57.hermescontrol.ui.chat.ChatMessage
+import com.m57.hermescontrol.ui.chat.ImageViewerModel
 import com.m57.hermescontrol.ui.chat.SystemBubble
 import com.m57.hermescontrol.ui.chat.ToolBubble
 
@@ -27,6 +29,8 @@ internal fun FullBleedToolRow(
     modifier: Modifier = Modifier,
     searchQuery: String = "",
     isCurrentMatch: Boolean = false,
+    delegationOutcomes: List<DelegationOutcome> = emptyList(),
+    onImageClick: ((ImageViewerModel) -> Unit)? = null,
 ) {
     Box(
         modifier =
@@ -35,7 +39,13 @@ internal fun FullBleedToolRow(
                 .padding(start = 16.dp, end = 16.dp)
                 .testTag("fullbleed_tool_row"),
     ) {
-        ToolBubble(message, searchQuery = searchQuery, isCurrentMatch = isCurrentMatch)
+        ToolBubble(
+            message,
+            searchQuery = searchQuery,
+            isCurrentMatch = isCurrentMatch,
+            delegationOutcomes = delegationOutcomes,
+            onImageClick = onImageClick,
+        )
     }
 }
 
@@ -49,7 +59,7 @@ internal fun FullBleedToolRow(
 @Composable
 internal fun FullBleedSystemEvent(
     message: ChatMessage,
-    onRespondApproval: (action: String, requestId: String?, reason: String?) -> Unit,
+    onRespondApproval: (action: String, requestId: String?, reason: String?, include: List<Int>?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     SystemBubble(

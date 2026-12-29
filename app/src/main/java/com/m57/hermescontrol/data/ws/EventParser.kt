@@ -116,7 +116,36 @@ object EventParser {
             }
 
             "message.start" -> {
-                WsEvent.MessageStart(sessionId, turnIdOf(payload?.get("turn_id")))
+                val userAttachmentRefs =
+                    (payload?.get("user_attachment_refs") as? List<*>)
+                        ?.mapNotNull { (it as? String)?.trim()?.takeIf(String::isNotEmpty) }
+                        .orEmpty()
+                WsEvent.MessageStart(
+                    sessionId = sessionId,
+                    turnId = turnIdOf(payload?.get("turn_id")),
+                    userText = payload?.get("user_text") as? String,
+                    userAttachmentRefs = userAttachmentRefs,
+                    userSubmissionId =
+                        (payload?.get("user_submission_id") as? String)
+                            ?.trim()
+                            ?.takeIf(String::isNotEmpty),
+                    userPromptDeferred = payload?.get("user_prompt_deferred") == true,
+                    userPromptBatch = payload?.get("user_prompt_batch") == true,
+                    displayKind =
+                        (payload?.get("display_kind") as? String)
+                            ?.trim()
+                            ?.takeIf(String::isNotEmpty),
+                    displayText = (payload?.get("display_text") as? String)?.takeIf(String::isNotBlank),
+                    notificationCategory =
+                        (payload?.get("notification_category") as? String)
+                            ?.trim()
+                            ?.takeIf(String::isNotEmpty),
+                    text = payload?.get("text") as? String,
+                    admissionId =
+                        ((payload?.get("admission_id") as? String) ?: (params["admission_id"] as? String))
+                            ?.trim()
+                            ?.takeIf(String::isNotEmpty),
+                )
             }
 
             "message.token", "message.delta" -> {
@@ -519,6 +548,7 @@ object EventParser {
                             }
                         }
                     }
+                val meta = payload?.let(::parseApprovalMetadata) ?: ApprovalMetadata()
                 WsEvent.ApprovalRequest(
                     command,
                     description,
@@ -534,10 +564,16 @@ object EventParser {
                     host = kindFields?.host,
                     label = kindFields?.label,
                     risk = kindFields?.risk,
+                    jobs = kindFields?.jobs,
                     createdAt = (payload?.get("created_at") as? Number)?.toDouble(),
                     deadlineAt = (payload?.get("deadline_at") as? Number)?.toDouble(),
                     remainingSeconds = (payload?.get("remaining_s") as? Number)?.toDouble(),
                     restored = payload?.get("restored") == true,
+                    runsOn = meta.runsOn,
+                    boundary = meta.boundary,
+                    why = meta.why,
+                    ruleProposal = meta.ruleProposal,
+                    effect = meta.effect,
                 )
             }
 
@@ -650,6 +686,15 @@ object EventParser {
 
             "plugin.card" -> {
                 parsePluginCard(payload, sessionId, rawJson)
+            }
+
+            "provider.auth.changed" -> {
+                val health =
+                    payload?.let {
+                        com.m57.hermescontrol.data.ws.contract
+                            .parseProviderAuthHealth(it)
+                    }
+                if (health != null) WsEvent.ProviderAuthChanged(health) else WsEvent.Unknown(rawJson)
             }
 
             else -> {

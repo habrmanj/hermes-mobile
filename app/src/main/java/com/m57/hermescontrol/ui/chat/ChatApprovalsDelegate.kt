@@ -5,17 +5,23 @@ import com.m57.hermescontrol.data.ws.WsMethods
 import com.m57.hermescontrol.data.ws.contract.ApprovalPendingParams
 import com.m57.hermescontrol.data.ws.contract.ApprovalReceivedParams
 import com.m57.hermescontrol.data.ws.contract.ApprovalRespondParams
+import com.m57.hermescontrol.data.ws.contract.ApprovalSaveRuleParams
+import com.m57.hermescontrol.data.ws.contract.HermesRpcCaller
 import com.m57.hermescontrol.data.ws.contract.RpcMethods
+import com.m57.hermescontrol.data.ws.contract.TypedRpcCaller
 import com.m57.hermescontrol.data.ws.contract.TypedRpcSender
 import com.m57.hermescontrol.data.ws.parseApprovalKindFields
+import com.m57.hermescontrol.data.ws.parseApprovalMetadata
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 
 /**
  * Owns approval rendering, deduplication, user response submission, and
@@ -32,6 +38,7 @@ class ChatApprovalsDelegate(
     private val trackRequest: (id: String, method: String) -> Unit,
     private val addSystemMessage: (text: String) -> Unit,
     private val respondToServerRequest: ((String, JsonElement) -> Unit)? = null,
+    private val rpcCaller: TypedRpcCaller = HermesRpcCaller,
 ) {
     fun handleApprovalRequest(event: WsEvent.ApprovalRequest) {
         val existingIndex =
@@ -70,6 +77,13 @@ class ChatApprovalsDelegate(
                                                 host = event.host ?: approval.host,
                                                 label = event.label ?: approval.label,
                                                 risk = event.risk ?: approval.risk,
+                                                jobs = event.jobs ?: approval.jobs,
+                                                runsOn = event.runsOn ?: approval.runsOn,
+                                                boundary = event.boundary ?: approval.boundary,
+                                                why = event.why ?: approval.why,
+                                                ruleProposal = event.ruleProposal ?: approval.ruleProposal,
+                                                effect = event.effect ?: approval.effect,
+                                                expired = false,
                                             ),
                                     )
                                 }
@@ -102,10 +116,16 @@ class ChatApprovalsDelegate(
                         host = event.host,
                         label = event.label,
                         risk = event.risk,
+                        jobs = event.jobs,
                         createdAt = event.createdAt,
                         deadlineAt = event.deadlineAt,
                         remainingSeconds = event.remainingSeconds,
                         restored = event.restored,
+                        runsOn = event.runsOn,
+                        boundary = event.boundary,
+                        why = event.why,
+                        ruleProposal = event.ruleProposal,
+                        effect = event.effect,
                     ),
             )
         uiState.update { state ->
@@ -190,6 +210,7 @@ class ChatApprovalsDelegate(
         action: String,
         targetRequestId: String? = null,
         reason: String? = null,
+        include: List<Int>? = null,
     ) {
         val state = uiState.value
         val approvalMsg =
@@ -204,6 +225,10 @@ class ChatApprovalsDelegate(
                 state.messages.lastOrNull { it.approvalInfo != null }
             } ?: return
         val sessionId = runtimeSessionId() ?: state.currentSessionId ?: return
+        if (action == "save_rule") {
+            saveApprovalRule(approvalMsg, sessionId)
+            return
+        }
         // Desktop sends `once` for a single run; legacy mobile sent `approve`
         // (any non-deny still unblocks, but stay on-spec going forward).
         val choice = if (action == "approve") "once" else action
@@ -214,6 +239,16 @@ class ChatApprovalsDelegate(
             reason
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() && choice == "deny" && approvalMsg.approvalInfo?.kind?.isSandbox == true }
+        // Omit `include` when denying, empty, or keeping all jobs (backend: absent = all).
+        val jobs = approvalMsg.approvalInfo?.jobs
+        val selectedInclude =
+            if (choice == "deny" || include.isNullOrEmpty() || jobs.isNullOrEmpty()) {
+                null
+            } else {
+                val validIndices = jobs.map { it.index }.toSet()
+                val filtered = include.filter { it in validIndices }.distinct().sorted()
+                filtered.takeIf { it.isNotEmpty() && it.size < validIndices.size }
+            }
 
         // Clear buttons immediately
         uiState.update { s ->
@@ -237,6 +272,11 @@ class ChatApprovalsDelegate(
                         put("choice", choice)
                         put("all", false)
                         if (denyReason != null) put("reason", denyReason)
+                        if (selectedInclude != null) {
+                            putJsonArray("include") {
+                                selectedInclude.forEach { add(it) }
+                            }
+                        }
                     },
                 )
                 return@launch
@@ -249,10 +289,45 @@ class ChatApprovalsDelegate(
                     all = false,
                     requestId = requestId,
                     reason = denyReason,
+                    include = selectedInclude,
                 ),
             ) { id -> trackRequest(id, WsMethods.APPROVAL_RESPOND) }
             // The queue can hold more pendings — surface the next one.
             replayPendingApproval(sessionId)
+        }
+    }
+
+    private fun saveApprovalRule(
+        approvalMsg: ChatMessage,
+        sessionId: String,
+    ) {
+        val requestId = approvalMsg.approvalInfo?.requestId ?: return
+        uiState.update { s ->
+            s.copy(
+                messages =
+                    s.messages.map {
+                        if (it.id == approvalMsg.id) it.copy(approvalInfo = null) else it
+                    },
+            )
+        }
+        scope.launch(ioDispatcher) {
+            val message =
+                runCatching {
+                    val result =
+                        rpcCaller.call(
+                            RpcMethods.APPROVAL_SAVE_RULE,
+                            ApprovalSaveRuleParams(sessionId = sessionId, requestId = requestId),
+                        )
+                    when (result.status) {
+                        "saved" -> "Saved approval rule for next time"
+                        "already_covered", "already_saved" -> "Approval rule already saved"
+                        "pending" -> "Approval is still pending"
+                        "not_allowed" -> "Saving a rule is not allowed for this command"
+                        "profile_gone" -> "Profile no longer exists"
+                        else -> "Could not save rule (${result.status})"
+                    }
+                }.getOrElse { "Could not save approval rule: ${it.message ?: "unknown error"}" }
+            addSystemMessage(message)
         }
     }
 
@@ -270,7 +345,11 @@ class ChatApprovalsDelegate(
                                         message.id == requestId
                                 )
                         if (matches) {
-                            message.copy(approvalInfo = null)
+                            if (info.ruleProposal != null && info.requestId != null) {
+                                message.copy(approvalInfo = info.copy(expired = true, choices = emptyList()))
+                            } else {
+                                message.copy(approvalInfo = null)
+                            }
                         } else {
                             message
                         }
@@ -290,6 +369,7 @@ internal fun parseApprovalMap(
     sessionId: String?,
 ): WsEvent.ApprovalRequest? {
     val kindFields = parseApprovalKindFields(map) ?: return null
+    val metadata = parseApprovalMetadata(map)
 
     @Suppress("UNCHECKED_CAST")
     val patternKeys = (map["pattern_keys"] as? List<*>)?.filterIsInstance<String>()
@@ -330,9 +410,15 @@ internal fun parseApprovalMap(
         host = kindFields.host,
         label = kindFields.label,
         risk = kindFields.risk,
+        jobs = kindFields.jobs,
         createdAt = (map["created_at"] as? Number)?.toDouble(),
         deadlineAt = (map["deadline_at"] as? Number)?.toDouble(),
         remainingSeconds = (map["remaining_s"] as? Number)?.toDouble(),
         restored = map["restored"] == true,
+        runsOn = metadata.runsOn,
+        boundary = metadata.boundary,
+        why = metadata.why,
+        ruleProposal = metadata.ruleProposal,
+        effect = metadata.effect,
     )
 }

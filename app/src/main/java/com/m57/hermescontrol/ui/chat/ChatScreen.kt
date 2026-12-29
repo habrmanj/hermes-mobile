@@ -88,6 +88,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.m57.hermescontrol.BuildConfig
 import com.m57.hermescontrol.ExternalActivityLifecycleGuard
 import com.m57.hermescontrol.HistoryScreen
+import com.m57.hermescontrol.InboxScreen
 import com.m57.hermescontrol.NavigationController
 import com.m57.hermescontrol.PetScreen
 import com.m57.hermescontrol.R
@@ -96,6 +97,10 @@ import com.m57.hermescontrol.SettingsScreen
 import com.m57.hermescontrol.SystemLogsKey
 import com.m57.hermescontrol.applock.AlertDialog
 import com.m57.hermescontrol.applock.DropdownMenu
+import com.m57.hermescontrol.applock.LocalPrivateWindowsBlocked
+import com.m57.hermescontrol.assistant.AssistantLaunch
+import com.m57.hermescontrol.assistant.AssistantLaunchMode
+import com.m57.hermescontrol.assistant.AssistantLauncher
 import com.m57.hermescontrol.data.local.AgentDisplayName
 import com.m57.hermescontrol.data.local.AuthManager
 import com.m57.hermescontrol.data.model.Attachment
@@ -119,6 +124,11 @@ import com.m57.hermescontrol.theme.chatFontScaleForIndex
 import com.m57.hermescontrol.theme.chatFontScaleIndex
 import com.m57.hermescontrol.ui.chat.artifacts.ArtifactModel
 import com.m57.hermescontrol.ui.chat.artifacts.ArtifactPreviewDialog
+import com.m57.hermescontrol.ui.chat.artifacts.ChatArtifactsButton
+import com.m57.hermescontrol.ui.chat.artifacts.ChatArtifactsSheet
+import com.m57.hermescontrol.ui.chat.artifacts.SessionArtifactExtractor
+import com.m57.hermescontrol.ui.chat.components.ChatActivityBellButton
+import com.m57.hermescontrol.ui.chat.components.ChatActivitySheet
 import com.m57.hermescontrol.ui.chat.components.ChatAppUpdateSection
 import com.m57.hermescontrol.ui.chat.components.ChatConnectionBanner
 import com.m57.hermescontrol.ui.chat.components.ChatFooterRow
@@ -142,6 +152,7 @@ import com.m57.hermescontrol.ui.chat.components.ProjectBadge
 import com.m57.hermescontrol.ui.chat.components.ProjectPickerChip
 import com.m57.hermescontrol.ui.chat.components.ProjectPickerSheet
 import com.m57.hermescontrol.ui.chat.components.ProviderUsageChip
+import com.m57.hermescontrol.ui.chat.components.ProviderUsageDetailSheet
 import com.m57.hermescontrol.ui.chat.components.ReactionHeartsOverlay
 import com.m57.hermescontrol.ui.chat.components.ReloginDialog
 import com.m57.hermescontrol.ui.chat.components.ReplyErrorCard
@@ -172,6 +183,7 @@ import com.m57.hermescontrol.ui.chat.components.shouldShowLiveCallButton
 import com.m57.hermescontrol.ui.chat.components.shouldShowProgressChip
 import com.m57.hermescontrol.ui.chat.components.tailContentKey
 import com.m57.hermescontrol.ui.chat.fullbleed.FullBleedChatList
+import com.m57.hermescontrol.ui.chat.fullbleed.JumpToMessageRequest
 import com.m57.hermescontrol.ui.chat.fullbleed.TranscriptActions
 import com.m57.hermescontrol.ui.common.ActionProgressDialog
 import com.m57.hermescontrol.ui.common.AutoScrollingTitleText
@@ -185,6 +197,7 @@ import com.m57.hermescontrol.ui.model.components.ModelPickerDialog
 import com.m57.hermescontrol.ui.pet.ChatPetCompanion
 import com.m57.hermescontrol.ui.pet.PetBubble
 import com.m57.hermescontrol.ui.pet.PetViewModel
+import com.m57.hermescontrol.ui.sessions.SessionActivityViewModel
 import com.m57.hermescontrol.ui.settings.SettingsViewModel
 import com.m57.hermescontrol.ui.wrapped.ChatWrappedBannerSection
 import com.m57.hermescontrol.util.ConnectorUrlValidator
@@ -247,6 +260,13 @@ fun ChatScreen(
     val sessionControlState by viewModel.sessionControlState.collectAsStateWithLifecycle()
     val settingsViewModel: SettingsViewModel = viewModel()
     val settingsState by settingsViewModel.uiState.collectAsStateWithLifecycle()
+    val activityViewModel: SessionActivityViewModel = viewModel()
+    val activityState by activityViewModel.uiState.collectAsStateWithLifecycle()
+    val profileLockState by ProfileLock.state.collectAsStateWithLifecycle()
+    var showActivitySheet by remember { mutableStateOf(false) }
+    LaunchedEffect(activityViewModel) {
+        activityViewModel.startObserving()
+    }
     ChatKeepScreenAwakeEffect(enabled = settingsState.keepScreenAwake)
     androidx.lifecycle.compose.LifecycleResumeEffect(settingsViewModel) {
         settingsViewModel.refreshKeepScreenAwake()
@@ -369,6 +389,7 @@ fun ChatScreen(
     val scrollScope = rememberCoroutineScope()
     val scrollController = rememberChatScrollController(listState, scrollScope)
     var showContextSheet by remember { mutableStateOf(false) }
+    var showProviderUsageSheet by remember { mutableStateOf(false) }
     var pendingSavePath by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingSaveName by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingSaveMimeType by rememberSaveable { mutableStateOf<String?>(null) }
@@ -565,6 +586,12 @@ fun ChatScreen(
     }
     var viewingImage by rememberSaveable { mutableStateOf<ImageViewerModel?>(null) }
     var viewingArtifact by remember { mutableStateOf<ArtifactModel?>(null) }
+    var showArtifactsSheet by remember { mutableStateOf(false) }
+    var jumpToMessageRequest by remember { mutableStateOf<JumpToMessageRequest?>(null) }
+    val sessionArtifacts =
+        remember(transcriptState.messages, settingsState.baseUrl, settingsState.selectedProfileId) {
+            SessionArtifactExtractor.extract(transcriptState.messages)
+        }
     val snackbarHostState = remember { SnackbarHostState() }
     val imagePaste =
         rememberChatImagePaste(viewModel) { message ->
@@ -572,6 +599,32 @@ fun ChatScreen(
         }
     val launchExternalActivity: (() -> Unit) -> Unit = { launch ->
         launchExternalActivityWithLease(context, launch)
+    }
+    val onSaveAttachment: (com.m57.hermescontrol.data.model.Attachment) -> Unit = { attachment ->
+        if (canStartAttachmentSave(pendingSavePath, state.savingAttachmentPath)) {
+            pendingSavePath = viewModel.gatewayPathFor(attachment)
+            pendingSaveName = attachment.name
+            pendingSaveMimeType = attachment.mimeType
+            launchExternalActivity {
+                saveAttachmentLauncher.launch(
+                    Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type =
+                            attachment.mimeType
+                                .substringBefore(';')
+                                .trim()
+                                .takeIf { it.isNotBlank() } ?: "application/octet-stream"
+                        putExtra(
+                            Intent.EXTRA_TITLE,
+                            attachment.name
+                                .substringAfterLast('/')
+                                .substringAfterLast('\\')
+                                .ifBlank { "download" },
+                        )
+                    },
+                )
+            }
+        }
     }
 
     val invalidResponseError = stringResource(R.string.session_integrations_err_invalid_response)
@@ -610,6 +663,7 @@ fun ChatScreen(
     }
 
     val voiceLiveStatus by viewModel.voiceLiveStatus.collectAsStateWithLifecycle()
+    val voiceLiveStatusSettled by viewModel.voiceLiveStatusSettled.collectAsStateWithLifecycle()
     val voiceLiveState by viewModel.voiceLiveState.collectAsStateWithLifecycle()
     LaunchedEffect(voiceLiveState.isActive, speechController) {
         if (voiceLiveState.isActive) {
@@ -699,6 +753,48 @@ fun ChatScreen(
             context = context,
         )
 
+    // Assist gesture: consume the one-shot launch request parked by
+    // AssistantLauncher once the session can actually honour it — straight into
+    // listening, never an empty chat. Gated on the app-lock and relogin state
+    // so a gesture (or any external ACTION_ASSIST) cannot arm the mic behind
+    // the lock screen, and on the live-engine status having settled so a cold
+    // start does not consume the request before the delegate knows whether
+    // Live Voice is available.
+    val pendingAssistantLaunch = AssistantLaunch.pending
+    val privateWindowsBlocked = LocalPrivateWindowsBlocked.current
+    LaunchedEffect(
+        pendingAssistantLaunch,
+        state.connectionStatus,
+        state.isSessionReady,
+        state.isDraftSession,
+        voiceLiveStatusSettled,
+        privateWindowsBlocked,
+        reloginState.visible,
+    ) {
+        if (!pendingAssistantLaunch) return@LaunchedEffect
+        if (privateWindowsBlocked || reloginState.visible) return@LaunchedEffect
+        if (state.connectionStatus != ConnectionStatus.CONNECTED) return@LaunchedEffect
+        if (!(state.isSessionReady || state.isDraftSession)) return@LaunchedEffect
+        val mode = AssistantLauncher.resolveMode()
+        if (mode == AssistantLaunchMode.LIVE_VOICE && !voiceLiveStatusSettled) return@LaunchedEffect
+        if (!AssistantLaunch.take()) return@LaunchedEffect
+        when (mode) {
+            AssistantLaunchMode.LIVE_VOICE -> {
+                if (voiceLiveStatus?.activeLiveEngine != null) {
+                    requestStartLiveCall()
+                } else {
+                    // Gateway has no Live Voice engine — fall back to mic dictation.
+                    mediaLaunchers.onMicTap()
+                }
+            }
+
+            AssistantLaunchMode.NEW_CHAT -> {
+                viewModel.startNewChat(null)
+                mediaLaunchers.onMicTap()
+            }
+        }
+    }
+
     val isChatContentReadable =
         !reloginState.visible &&
             updateConfirmation == null &&
@@ -708,6 +804,7 @@ fun ChatScreen(
             state.sudoPrompt == null &&
             state.secretPrompt == null &&
             !showContextSheet &&
+            !showProviderUsageSheet &&
             !showSubagentInspectionSheet &&
             !showSessionControlSheet &&
             !showConnectionSwitcher &&
@@ -775,8 +872,10 @@ fun ChatScreen(
                         onDismiss = { showTitleActions = false },
                         canCloseSession = canCloseSession,
                         snackbar = snackbarHostState,
+                        projects = state.allProjects,
                         onRenamed = viewModel::onChatTitleRenamed,
                         onArchived = viewModel::onChatArchived,
+                        onProjectChanged = viewModel::onSessionProjectChanged,
                     )
                 }
                 // Connection status dot — red when offline, hidden when connected
@@ -829,6 +928,29 @@ fun ChatScreen(
             }
         },
         actions = {
+            ChatArtifactsButton(
+                count = sessionArtifacts.size,
+                onClick = {
+                    focusManager.clearFocus(force = true)
+                    softwareKeyboard?.hide()
+                    showArtifactsSheet = true
+                },
+            )
+
+            val activityBadgeItems =
+                remember(activityState.items, state.currentSessionId) {
+                    activityState.badgeItemsExcluding(state.currentSessionId)
+                }
+            ChatActivityBellButton(
+                badgeItems = activityBadgeItems,
+                onClick = {
+                    focusManager.clearFocus(force = true)
+                    softwareKeyboard?.hide()
+                    activityViewModel.refresh()
+                    showActivitySheet = true
+                },
+            )
+
             HermesIconButton(
                 imageVector = Icons.Filled.Add,
                 label = stringResource(R.string.content_desc_new_chat),
@@ -867,11 +989,18 @@ fun ChatScreen(
                         isSearchActive = searchState.isActive,
                         isHistoricalTimeline = timelineState.isHistorical,
                         canManageSession = savedSessionId != null,
+                        artifactsCount = sessionArtifacts.size,
                         keepScreenAwake = settingsState.keepScreenAwake,
                         keepConnectedInBackground = settingsState.keepConnectedInBackground,
                         onOpenConnectionSwitcher = {
                             showSessionMenu = false
                             showConnectionSwitcher = true
+                        },
+                        onOpenArtifacts = {
+                            showSessionMenu = false
+                            focusManager.clearFocus(force = true)
+                            softwareKeyboard?.hide()
+                            showArtifactsSheet = true
                         },
                         onOpenMcpToggle = {
                             showSessionMenu = false
@@ -1069,33 +1198,6 @@ fun ChatScreen(
                             onIndexChange = { onChatFontIndexChange.value(it) },
                         ),
             ) {
-                val onSaveAttachment: (com.m57.hermescontrol.data.model.Attachment) -> Unit = { attachment ->
-                    if (canStartAttachmentSave(pendingSavePath, state.savingAttachmentPath)) {
-                        pendingSavePath = viewModel.gatewayPathFor(attachment)
-                        pendingSaveName = attachment.name
-                        pendingSaveMimeType = attachment.mimeType
-                        launchExternalActivity {
-                            saveAttachmentLauncher.launch(
-                                Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                                    addCategory(Intent.CATEGORY_OPENABLE)
-                                    type =
-                                        attachment.mimeType
-                                            .substringBefore(';')
-                                            .trim()
-                                            .takeIf { it.isNotBlank() } ?: "application/octet-stream"
-                                    putExtra(
-                                        Intent.EXTRA_TITLE,
-                                        attachment.name
-                                            .substringAfterLast('/')
-                                            .substringAfterLast('\\')
-                                            .ifBlank { "download" },
-                                    )
-                                },
-                            )
-                        }
-                    }
-                }
-
                 // Full-bleed chat renderer (issue #866) — the single chat
                 // surface since the bubble renderer was removed.
                 FullBleedChatList(
@@ -1112,8 +1214,8 @@ fun ChatScreen(
                             onSaveAttachment = onSaveAttachment,
                             onImageClick = { viewingImage = it },
                             onArtifactClick = { viewingArtifact = it },
-                            onRespondApproval = { action, requestId, reason ->
-                                viewModel.respondToApproval(action, requestId, reason)
+                            onRespondApproval = { action, requestId, reason, include ->
+                                viewModel.respondToApproval(action, requestId, reason, include)
                             },
                             onRespondClarify = viewModel::respondToClarify,
                             onRespondClarifyBatch = viewModel::respondToClarifyBatch,
@@ -1147,6 +1249,8 @@ fun ChatScreen(
                     // Pinch-to-zoom text scale: live value while pinching,
                     // persisted value otherwise.
                     chatFontScale = chatFontScale,
+                    jumpToMessageRequest = jumpToMessageRequest,
+                    onJumpToMessageHandled = { jumpToMessageRequest = null },
                     replyErrorContent =
                         state.replyFailure?.takeUnless { timelineState.isHistorical }?.let { failure ->
                             {
@@ -1261,9 +1365,9 @@ fun ChatScreen(
                 )
             }
 
-            // Workspace: pickable until the first message, then a read-only badge (#1527).
-            LaunchedEffect(state.isConnected, state.hasConversation) {
-                if (state.isConnected && !state.hasConversation) viewModel.loadStartableProjects()
+            // Workspace: load active projects whenever connected so both draft picker and Manage chat have them.
+            LaunchedEffect(state.isConnected, dataScope) {
+                if (state.isConnected) viewModel.loadStartableProjects()
             }
             LaunchedEffect(
                 state.isConnected,
@@ -1290,9 +1394,28 @@ fun ChatScreen(
                         )
                     } else {
                         val sessionProject =
-                            remember(state.sessionProjectId, state.stagedProject, state.startableProjects) {
-                                state.startableProjects.firstOrNull { it.id == state.sessionProjectId }
-                                    ?: state.stagedProject
+                            remember(
+                                state.explicitProjectId,
+                                state.sessionProjectId,
+                                state.stagedProject,
+                                state.allProjects,
+                            ) {
+                                when (val explicit = state.explicitProjectId?.trim()) {
+                                    "" -> {
+                                        null
+                                    }
+
+                                    null -> {
+                                        state.allProjects.firstOrNull { it.id == state.sessionProjectId }
+                                            ?: state.stagedProject
+                                    }
+
+                                    else -> {
+                                        state.allProjects.firstOrNull { it.id == explicit }
+                                            ?: state.allProjects.firstOrNull { it.id == state.sessionProjectId }
+                                            ?: state.stagedProject
+                                    }
+                                }
                             }
                         var showMoveSheet by remember { mutableStateOf(false) }
                         if (state.startableProjects.isNotEmpty() && !timelineState.isHistorical) {
@@ -1319,6 +1442,7 @@ fun ChatScreen(
                     ProviderUsageChip(
                         accountUsage = state.accountUsage,
                         sessionUsage = state.sessionUsage,
+                        onClick = { showProviderUsageSheet = true },
                         modifier = Modifier.padding(end = 12.dp),
                     )
                 },
@@ -1331,6 +1455,8 @@ fun ChatScreen(
                 usedTokens = state.usedContextTokens,
                 fullTokens = state.fullContextTokens,
                 compressionCount = state.compressionCount,
+                promptCacheMiss = state.sessionUsage?.promptCacheMiss,
+                promptCacheWarmUntil = state.sessionUsage?.promptCacheWarmUntil,
                 onClick = {
                     showContextSheet = true
                     viewModel.fetchSessionDetailBreakdown()
@@ -1521,6 +1647,36 @@ fun ChatScreen(
             onOpenChat = NavigationController::openChatSession,
         )
 
+        if (showActivitySheet) {
+            ChatActivitySheet(
+                state = activityState,
+                currentSessionId = state.currentSessionId,
+                showOpenInbox = !profileLockState.locked || ProfileLock.allows(InboxScreen),
+                onDismiss = { showActivitySheet = false },
+                onRefresh = { activityViewModel.refresh() },
+                onOpenSession = { targetSessionId ->
+                    showActivitySheet = false
+                    if (targetSessionId != state.currentSessionId) {
+                        viewModel.switchSession(targetSessionId)
+                    }
+                },
+                onMarkRead = { targetSessionId ->
+                    activityViewModel.markRead(targetSessionId)
+                },
+                onMarkAllRead = {
+                    activityViewModel.markAllRead()
+                },
+                onOpenHistory = {
+                    showActivitySheet = false
+                    NavigationController.navigateTo(HistoryScreen)
+                },
+                onOpenInbox = {
+                    showActivitySheet = false
+                    NavigationController.navigateTo(InboxScreen)
+                },
+            )
+        }
+
         // In-session model picker (issue #589) — opens on "/model".
         if (state.showModelPicker) {
             ModelPickerDialog(
@@ -1532,6 +1688,7 @@ fun ChatScreen(
                 showUseDefaultOption = state.modelPickerCanUseDefault,
                 useDefaultEnabled = !state.isModelResetPending,
                 onUseDefault = { viewModel.resetSessionModel() },
+                servingFallback = state.modelPickerServingFallback,
                 daybreakEnabled = state.daybreakEnabled,
                 daybreakPending = state.daybreakPending,
                 onDaybreakToggle = { viewModel.setDaybreak(it) },
@@ -1583,12 +1740,25 @@ fun ChatScreen(
         if (showContextSheet) {
             ContextDetailSheet(
                 breakdown = state.contextBreakdown,
-                isLoading = state.isContextDetailLoading,
-                errorMessage = state.contextDetailError,
                 usedTokens = state.usedContextTokens,
                 fullTokens = state.fullContextTokens,
+                promptCacheMiss = state.sessionUsage?.promptCacheMiss,
+                promptCacheWarmUntil = state.sessionUsage?.promptCacheWarmUntil,
+                isLoading = state.isContextDetailLoading,
+                errorMessage = state.contextDetailError,
                 onRetry = viewModel::fetchSessionDetailBreakdown,
                 onDismiss = { showContextSheet = false },
+            )
+        }
+
+        if (showProviderUsageSheet) {
+            ProviderUsageDetailSheet(
+                accountUsage = state.accountUsage,
+                sessionUsage = state.sessionUsage,
+                fetchedAtMs = state.accountUsageFetchedAtMs,
+                isLoading = state.isAccountUsageLoading,
+                onRefresh = { viewModel.refreshAccountUsage(force = true) },
+                onDismiss = { showProviderUsageSheet = false },
             )
         }
 
@@ -1648,6 +1818,49 @@ fun ChatScreen(
             ArtifactPreviewDialog(
                 artifact = artifact,
                 onDismissRequest = { viewingArtifact = null },
+            )
+        }
+
+        if (showArtifactsSheet) {
+            @Suppress("DEPRECATION")
+            val artifactsClipboard = LocalClipboardManager.current
+            val copiedToast = stringResource(R.string.chat_artifacts_copied_toast)
+            val openLinkFailedToast = stringResource(R.string.chat_artifacts_open_link_failed)
+            ChatArtifactsSheet(
+                artifacts = sessionArtifacts,
+                savingAttachmentPath = pendingSavePath ?: transcriptState.savingAttachmentPath,
+                openingAttachmentPath = transcriptState.openingAttachmentPath,
+                onDismiss = { showArtifactsSheet = false },
+                onOpenImage = { viewingImage = it },
+                onOpenPreview = { viewingArtifact = it },
+                onOpenFile = viewModel::openAttachment,
+                onSaveAttachment = onSaveAttachment,
+                onOpenUrl = { url ->
+                    if (url.startsWith("http://", ignoreCase = true) ||
+                        url.startsWith("https://", ignoreCase = true)
+                    ) {
+                        try {
+                            launchExternalActivity {
+                                val intent =
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                context.startActivity(intent)
+                            }
+                        } catch (_: Exception) {
+                            scrollScope.launch { snackbarHostState.showSnackbar(openLinkFailedToast) }
+                        }
+                    }
+                },
+                onCopyText = { text ->
+                    artifactsClipboard.setText(AnnotatedString(text))
+                    scrollScope.launch {
+                        snackbarHostState.showSnackbar(SuccessSnackbarVisuals(copiedToast))
+                    }
+                },
+                onJumpToMessage = { messageId ->
+                    jumpToMessageRequest = JumpToMessageRequest(messageId = messageId)
+                },
             )
         }
 

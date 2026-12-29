@@ -13,6 +13,7 @@ import com.m57.hermescontrol.data.model.BulkDeleteRequest
 import com.m57.hermescontrol.data.model.LiveWorkCounts
 import com.m57.hermescontrol.data.model.LiveWorkRoster
 import com.m57.hermescontrol.data.model.ProjectInfo
+import com.m57.hermescontrol.data.model.ProjectMembershipEdit
 import com.m57.hermescontrol.data.model.PruneRequest
 import com.m57.hermescontrol.data.model.SessionInfo
 import com.m57.hermescontrol.data.model.SessionListResponse
@@ -71,6 +72,17 @@ enum class HistorySection {
     CONVERSATIONS,
     AUTOMATIONS,
 }
+
+internal val HistorySection.sourceParam: String?
+    get() = if (this == HistorySection.AUTOMATIONS) "cron" else null
+
+internal val HistorySection.excludeSourcesParam: String?
+    get() = if (this == HistorySection.CONVERSATIONS) "cron" else null
+
+internal fun sessionListCacheKey(
+    section: HistorySection,
+    showArchived: Boolean = false,
+): String = "${section.name}:${section.sourceParam}:${section.excludeSourcesParam}:$showArchived"
 
 /**
  * Compact count for stat cards: max 3 digits + unit letter.
@@ -509,10 +521,10 @@ class SessionsViewModel(
         }
 
     private val HistorySection.source: String?
-        get() = if (this == HistorySection.AUTOMATIONS) "cron" else null
+        get() = sourceParam
 
     private val HistorySection.excludeSources: String?
-        get() = if (this == HistorySection.CONVERSATIONS) "cron" else null
+        get() = excludeSourcesParam
 
     private fun com.m57.hermescontrol.data.model.SessionListResponse.nextOffset(requestOffset: Int): Int =
         if (limit > 0) offset + limit else requestOffset + PAGE_SIZE
@@ -1161,6 +1173,105 @@ class SessionsViewModel(
         onArchived: () -> Unit,
     ) = changeHistoryFlag(session.id, HistoryFlag.ARCHIVE, session, owner, onArchived)
 
+    fun setSessionProject(
+        sessionId: String,
+        project: ProjectInfo?,
+    ) = updateSessionProject(sessionId, project)
+
+    internal fun setSessionProject(
+        sessionId: String,
+        project: ProjectInfo?,
+        owner: DataScope,
+        onUpdated: (String) -> Unit,
+    ) = updateSessionProject(sessionId, project, owner, onUpdated)
+
+    private fun updateSessionProject(
+        sessionId: String,
+        project: ProjectInfo?,
+        expectedOwner: DataScope? = null,
+        onUpdated: (String) -> Unit = {},
+    ) {
+        if (historyMutationJob?.isActive == true) return
+        val owner = runCatching { currentActionScope() }.getOrNull() ?: return
+        if (expectedOwner != null && expectedOwner != owner) return
+        clearHistoryFeedback()
+        val id = historySequence
+        val edit =
+            if (project != null) {
+                ProjectMembershipEdit.assigned(project.id)
+            } else {
+                ProjectMembershipEdit.detached()
+            }
+        val storedProjectId = project?.id ?: ""
+        val projectLabel =
+            project?.let {
+                it.name
+                    .trim()
+                    .ifEmpty {
+                        it.slug
+                            ?.trim()
+                            .orEmpty()
+                            .ifEmpty { it.id }
+                    }
+            }
+        launchHistoryMutation {
+            val result =
+                safeApiCall {
+                    val api = actionServiceFactory(owner)
+                    check(currentActionScope() == owner) { "History owner changed" }
+                    val body =
+                        fenced(
+                            api,
+                            sessionId,
+                            SessionRenameRequest(projectMembership = edit),
+                            owner.activeProfileId,
+                        )
+                    api.setSessionProject(sessionId, body)
+                }
+            when (result) {
+                is NetworkResult.Success -> {
+                    invalidateHistoryCaches(owner)
+                    if (currentActionScope() != owner) return@launchHistoryMutation
+                    if (!actionsOnly) {
+                        _uiState.update { state ->
+                            state.copy(
+                                sessions =
+                                    state.sessions.map { row ->
+                                        if (row.id == sessionId) row.copy(project_id = storedProjectId) else row
+                                    },
+                            )
+                        }
+                    }
+                    if (historySequence == id) {
+                        val feedback =
+                            if (projectLabel != null) {
+                                HistoryActionFeedback(
+                                    id = id,
+                                    messageRes = R.string.sessions_feedback_project_assigned,
+                                    messageArg = projectLabel,
+                                )
+                            } else {
+                                HistoryActionFeedback(
+                                    id = id,
+                                    messageRes = R.string.sessions_feedback_project_removed,
+                                )
+                            }
+                        _uiState.update { it.copy(historyFeedback = feedback) }
+                    }
+                    onUpdated(storedProjectId)
+                }
+
+                is NetworkResult.Failure -> {
+                    if (currentActionScope() == owner && historySequence == id) {
+                        _uiState.update {
+                            it.copy(toastMessage = "Project update failed: ${result.error.message}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun changeHistoryFlag(
         sessionId: String,
         flag: HistoryFlag,
@@ -1396,7 +1507,7 @@ class SessionsViewModel(
     private fun invalidateHistoryCaches(owner: DataScope) {
         for (section in HistorySection.entries) {
             for (archived in listOf(false, true)) {
-                val key = "${section.name}:${section.source}:${section.excludeSources}:$archived"
+                val key = sessionListCacheKey(section, archived)
                 sessionsPageCache.remove(owner.inMemoryKey(key))
                 SessionListCacheStore.remove(owner.persistentKey(key))
             }
@@ -1409,8 +1520,7 @@ class SessionsViewModel(
         loadSessions()
     }
 
-    private fun listKey(section: HistorySection) =
-        "${section.name}:${section.source}:${section.excludeSources}:${_uiState.value.showArchived}"
+    private fun listKey(section: HistorySection) = sessionListCacheKey(section, _uiState.value.showArchived)
 
     private fun invalidateListCache() {
         val section = _uiState.value.section

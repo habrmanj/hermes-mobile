@@ -59,6 +59,9 @@ internal data class CompletedSessionRef(
 ) {
     val isCron: Boolean
         get() = source?.trim().equals("cron", ignoreCase = true)
+
+    val isSubagent: Boolean
+        get() = source?.trim().equals("subagent", ignoreCase = true)
 }
 
 private const val TAG = "ChatNotificationService"
@@ -223,6 +226,15 @@ class ChatNotificationService : Service() {
          */
         internal var turnRowResolver: TurnRowResolver = defaultTurnRowResolver
 
+        /**
+         * Fallback latest-assistant-row lookup used strictly for cross-transport
+         * ledger deduplication when [turnRowResolver] cannot prove a strict turn
+         * boundary (e.g. non-mobile-originated turn or correlation miss).
+         */
+        internal var latestAssistantRowResolver: suspend (String) -> Int? = { sessionId ->
+            latestAssistantMessageId(fetchTurnRows(sessionId))
+        }
+
         @Volatile
         internal var activeServiceInstance: ChatNotificationService? = null
 
@@ -332,10 +344,17 @@ class ChatNotificationService : Service() {
                                                     }
                                                 if (!isCurrent()) return@launch
                                                 val destination = plan.sessionId
+                                                val dedupeRowId =
+                                                    rowId ?: if (destination != null) {
+                                                        resolveLatestAssistantRow(destination)
+                                                    } else {
+                                                        null
+                                                    }
+                                                if (!isCurrent()) return@launch
                                                 val enrollment = AuthManager.notificationEnrollment(eventOwner)
                                                 val rowSourceKey =
-                                                    if (destination != null && rowId != null) {
-                                                        replyMessageRowSourceKey(destination, rowId)
+                                                    if (destination != null && dedupeRowId != null) {
+                                                        replyMessageRowSourceKey(destination, dedupeRowId)
                                                     } else {
                                                         null
                                                     }
@@ -432,7 +451,11 @@ class ChatNotificationService : Service() {
                                                         null
                                                     }
                                                 if (!isCurrent()) return@launch
-                                                if (ref != null && !ref.isCron && isCurrent()) {
+                                                val allowSessionAlert =
+                                                    ref != null &&
+                                                        !ref.isCron &&
+                                                        (!ref.isSubagent || AuthManager.isNotifySubagentCompletions())
+                                                if (allowSessionAlert && isCurrent()) {
                                                     // A failed turn must not read as success.
                                                     val failure =
                                                         replyFailureFromPayload(
@@ -450,11 +473,54 @@ class ChatNotificationService : Service() {
                                                         } else {
                                                             getString(R.string.notif_session_complete, snippet)
                                                         }
-                                                    showSessionCompleteNotification(ref, body, eventOwner, ::isCurrent)
+                                                    val dedupeRowId = resolveLatestAssistantRow(ref.storedId)
+                                                    if (!isCurrent()) return@launch
+                                                    val enrollment = AuthManager.notificationEnrollment(eventOwner)
+                                                    val sessionEligible = {
+                                                        isCurrent() &&
+                                                            (
+                                                                !ref.isSubagent ||
+                                                                    AuthManager.isNotifySubagentCompletions()
+                                                            )
+                                                    }
+                                                    if (enrollment != null && dedupeRowId != null) {
+                                                        NotificationDeliveryCoordinator.process.deliver(
+                                                            this@ChatNotificationService,
+                                                            NotificationEvent(
+                                                                eventOwner,
+                                                                enrollment,
+                                                                replyMessageRowSourceKey(ref.storedId, dedupeRowId),
+                                                                "reply",
+                                                                ref.storedId,
+                                                            ),
+                                                            isEligible = sessionEligible,
+                                                            post = {
+                                                                showSessionCompleteNotification(
+                                                                    ref,
+                                                                    body,
+                                                                    eventOwner,
+                                                                    sessionEligible,
+                                                                )
+                                                                true
+                                                            },
+                                                        )
+                                                    } else {
+                                                        showSessionCompleteNotification(
+                                                            ref,
+                                                            body,
+                                                            eventOwner,
+                                                            sessionEligible,
+                                                        )
+                                                    }
                                                 } else if (ref?.isCron == true) {
                                                     Log.d(
                                                         TAG,
                                                         "Session-complete notification skipped: cron session ${ref.storedId}",
+                                                    )
+                                                } else if (ref?.isSubagent == true) {
+                                                    Log.d(
+                                                        TAG,
+                                                        "Session-complete notification skipped: subagent session ${ref.storedId}",
                                                     )
                                                 } else {
                                                     Log.w(
@@ -581,6 +647,17 @@ class ChatNotificationService : Service() {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
+            null
+        }
+    }
+
+    private suspend fun resolveLatestAssistantRow(sessionId: String): Int? {
+        if (sessionId.isBlank()) return null
+        return try {
+            latestAssistantRowResolver(sessionId)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
             null
         }
     }

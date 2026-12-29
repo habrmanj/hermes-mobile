@@ -2,7 +2,11 @@ package com.m57.hermescontrol.ui.chat
 
 import com.m57.hermescontrol.data.model.Attachment
 import com.m57.hermescontrol.data.model.MessageReaction
+import com.m57.hermescontrol.data.ws.ApprovalBoundary
+import com.m57.hermescontrol.data.ws.ApprovalEffect
+import com.m57.hermescontrol.data.ws.ApprovalJob
 import com.m57.hermescontrol.data.ws.ApprovalKind
+import com.m57.hermescontrol.data.ws.RuleProposal
 import java.util.UUID
 
 /**
@@ -32,11 +36,21 @@ data class ApprovalInfo(
     val host: String? = null,
     val label: String? = null,
     val risk: String? = null,
+    /** Jobs of a batched `schedule` approval card (1-based `index`). */
+    val jobs: List<ApprovalJob>? = null,
     /** Timing metadata from `CanonicalPendingPrompt` (v1.0.8). */
     val createdAt: Double? = null,
     val deadlineAt: Double? = null,
     val remainingSeconds: Double? = null,
     val restored: Boolean = false,
+    /** Optional execution-boundary, explanation, connector effect, and rule proposal metadata. */
+    val runsOn: String? = null,
+    val boundary: ApprovalBoundary? = null,
+    val why: String? = null,
+    val ruleProposal: RuleProposal? = null,
+    val effect: ApprovalEffect? = null,
+    /** True when the prompt expired/settled while offering a saveable [ruleProposal]. */
+    val expired: Boolean = false,
 )
 
 /**
@@ -218,6 +232,8 @@ data class SubagentIndicator(
     val status: String? = null, // running / queued / completed / failed
     val summary: String? = null, // complete only
     val subagentId: String? = null,
+    /** Delegation id tying this child back to its `delegate_task` call. */
+    val delegationId: String? = null,
     /** Stored session holding the subagent transcript; null until the gateway reports it. */
     val childSessionId: String? = null,
     val logs: List<SubagentLogLine> = emptyList(),

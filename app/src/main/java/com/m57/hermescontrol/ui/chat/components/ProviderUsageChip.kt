@@ -38,24 +38,39 @@ private val windowUsedPattern =
 fun ProviderUsageChip(
     accountUsage: AccountUsageResponse?,
     sessionUsage: UsageSnapshotResponse?,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val text = providerUsageChipText(accountUsage, sessionUsage) ?: return
-    Surface(
-        modifier =
-            modifier
-                .testTag("chat_provider_usage_chip")
-                .semantics(mergeDescendants = true) { contentDescription = text },
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-    ) {
+    val chipModifier =
+        modifier
+            .testTag("chat_provider_usage_chip")
+            .semantics(mergeDescendants = true) { contentDescription = text }
+    val content: @Composable () -> Unit = {
         Text(
             text = text,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             style = MaterialTheme.typography.labelSmall,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+        )
+    }
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = chipModifier,
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            content = content,
+        )
+    } else {
+        Surface(
+            modifier = chipModifier,
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            content = content,
         )
     }
 }
@@ -115,6 +130,7 @@ private fun providerLabel(
         normalized == "openrouter" -> "OR"
         normalized == "openai-codex" -> "Codex"
         normalized == "anthropic" -> "Claude"
+        normalized == "vibe-cli" -> "Vibe"
         nousRoute || normalized == "nous" || normalized.startsWith("nous-") -> "Nous"
         normalized.isNotBlank() -> provider?.trim().orEmpty()
         nousRoute -> "Nous"
@@ -146,9 +162,14 @@ private fun parseUsageWindowSummary(lines: List<String>): String? {
 
 private fun shortWindowLabel(rawLabel: String): String? {
     val normalized = rawLabel.trim().lowercase(Locale.US)
+    // Monthly spellings must win over the generic "day" branch below.
+    val isMonth =
+        normalized.contains("month") || normalized.contains("30d") ||
+            normalized.contains("30-day") || normalized.contains("30 day")
     return when {
         normalized.contains("5-hour") || normalized.contains("5h") || normalized.contains("session") -> "5h"
         normalized.contains("week") || normalized.contains("7d") -> "7d"
+        isMonth -> "1mo"
         normalized.contains("day") || normalized.contains("24h") -> "1d"
         else -> null
     }

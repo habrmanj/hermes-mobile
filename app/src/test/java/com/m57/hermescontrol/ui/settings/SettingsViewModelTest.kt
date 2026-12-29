@@ -106,6 +106,10 @@ class SettingsViewModelTest {
         every { AuthManager.setNotifyKanbanAlerts(any()) } returns Unit
         every { AuthManager.isNotifySessionCompletions() } returns false
         every { AuthManager.setNotifySessionCompletions(any()) } returns Unit
+        every { AuthManager.isNotifySubagentCompletions() } returns true
+        every { AuthManager.setNotifySubagentCompletions(any()) } returns Unit
+        every { AuthManager.isNotifySessionPushOnly() } returns false
+        every { AuthManager.setNotifySessionPushOnly(any()) } returns Unit
         every { AuthManager.isNotifyCronCompletions() } returns false
         every { AuthManager.isNotifyCronAcrossConnections() } returns false
         every { AuthManager.setNotifyCronCompletions(any()) } returns Unit

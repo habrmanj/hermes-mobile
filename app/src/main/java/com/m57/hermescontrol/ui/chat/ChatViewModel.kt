@@ -13,10 +13,12 @@ import com.m57.hermescontrol.data.local.SlashUsageStore
 import com.m57.hermescontrol.data.model.AccountUsageResponse
 import com.m57.hermescontrol.data.model.Attachment
 import com.m57.hermescontrol.data.model.BusySendMode
+import com.m57.hermescontrol.data.model.DelegationOutcome
 import com.m57.hermescontrol.data.model.McpServer
 import com.m57.hermescontrol.data.model.ModelCapabilities
 import com.m57.hermescontrol.data.model.ModelInfoResponse
 import com.m57.hermescontrol.data.model.ModelProvider
+import com.m57.hermescontrol.data.model.PickerFallbackRoute
 import com.m57.hermescontrol.data.model.PinnedModel
 import com.m57.hermescontrol.data.model.ProcessInfo
 import com.m57.hermescontrol.data.model.ProjectInfo
@@ -61,6 +63,7 @@ import com.m57.hermescontrol.data.ws.HermesWsClient
 import com.m57.hermescontrol.data.ws.JsonRpcError
 import com.m57.hermescontrol.data.ws.MALFORMED_APPROVAL_CODE
 import com.m57.hermescontrol.data.ws.MALFORMED_APPROVAL_MESSAGE
+import com.m57.hermescontrol.data.ws.ModelOptionsRepository
 import com.m57.hermescontrol.data.ws.ProjectsSource
 import com.m57.hermescontrol.data.ws.PromptHistoryRepository
 import com.m57.hermescontrol.data.ws.StreamSegmentGate
@@ -347,6 +350,7 @@ data class ChatUiState(
     val modelPickerProviders: List<ModelProvider> = emptyList(),
     val modelPickerPinned: List<PinnedModel> = emptyList(),
     val modelPickerLoading: Boolean = false,
+    val modelPickerServingFallback: PickerFallbackRoute? = null,
     val modelSwitchConfirmMessage: String? = null,
     // #1588: multi-turn /undo N waits here for confirmation before command.dispatch.
     val undoConfirmCount: Int? = null,
@@ -395,6 +399,8 @@ data class ChatUiState(
     val sessionUsage: UsageSnapshotResponse? = null,
     /** Provider account blocks for the current session route, when the gateway/provider supports them. */
     val accountUsage: AccountUsageResponse? = null,
+    val accountUsageFetchedAtMs: Long? = null,
+    val isAccountUsageLoading: Boolean = false,
     // Attachment state
     val pendingAttachments: List<Attachment> = emptyList(),
     /** One-shot composer recovery after an attachment is rejected before send. */
@@ -407,6 +413,8 @@ data class ChatUiState(
     val btwState: BtwUiState? = null,
     /** Subagent delegation indicators (issue #538) — transient UI state. */
     val subagentIndicators: List<SubagentIndicator> = emptyList(),
+    /** Settled async delegation task outcomes for the active session (`subagent.list` `outcomes`). */
+    val delegationOutcomes: List<DelegationOutcome> = emptyList(),
     /** Currently inspected subagent ID for live transcript tail (issue #1089). */
     val inspectingSubagentId: String? = null,
     /** Transient live transcript tail state for the inspected subagent (issue #1089). */
@@ -428,8 +436,15 @@ data class ChatUiState(
     val stagedProject: ProjectInfo? = null,
     /** Projects a new chat can start in, from `projects.list`; empty hides the picker. */
     val startableProjects: List<ProjectInfo> = emptyList(),
+    /** Every non-archived project, including folder-less projects for chat membership. */
+    val allProjects: List<ProjectInfo> = emptyList(),
     /** Id of the named project owning the live session's cwd (`session.info.project`); null = default workspace. */
     val sessionProjectId: String? = null,
+    /**
+     * Tri-state persisted project membership (`sessions.project_id`):
+     * null = infer from [sessionProjectId] / cwd, "" = explicitly detached, non-empty = explicit project id.
+     */
+    val explicitProjectId: String? = null,
     /** True while `session.workspace.move` is in flight. */
     val isMovingProject: Boolean = false,
     val resumeError: String? = null,
@@ -686,6 +701,7 @@ class ChatViewModel(
             coroutineScope = viewModelScope,
         )
     val voiceLiveStatus: StateFlow<VoiceLiveStatusResponse?> = voiceLiveDelegate.status
+    val voiceLiveStatusSettled: StateFlow<Boolean> = voiceLiveDelegate.statusSettled
     val voiceLiveState: StateFlow<VoiceLiveUiState> = voiceLiveDelegate.uiState
 
     private val _autoSpeakEvents = MutableSharedFlow<AutoSpeakEvent>(extraBufferCapacity = 4)
@@ -1253,6 +1269,9 @@ class ChatViewModel(
             onModelSwitchInitiated = { onModelSwitchInitiated() },
             wsRequest = { params -> wsClient.call(RpcMethods.CONFIG_SET, params) },
             wsGetRequest = { params -> wsClient.call(RpcMethods.CONFIG_GET, params) },
+            getSessionServingFallback = { sessionId ->
+                ModelOptionsRepository().loadSessionServingFallback(sessionId)
+            },
         ).apply {
             attachScopeObserver(viewModelScope)
         }
@@ -2264,6 +2283,7 @@ class ChatViewModel(
                         host = kindFields.host,
                         label = kindFields.label,
                         risk = kindFields.risk,
+                        jobs = kindFields.jobs,
                     ),
                 )
             }
@@ -2436,6 +2456,17 @@ class ChatViewModel(
                     // Streaming finished — refresh the context meter now rather
                     // than waiting up to 5s for the next session-sync poll.
                     viewModelScope.launch { fetchContextUsage() }
+                }
+
+                is ReducerEffect.SyncCurrentSession -> {
+                    val sid = _uiState.value.currentSessionId
+                    if (sid != null) {
+                        if (sessionHasServerPresence) {
+                            syncCurrentSession()
+                        } else {
+                            loadSessionMessages(sid, sessionGeneration)
+                        }
+                    }
                 }
 
                 is ReducerEffect.DeleteLocalMessage -> {
@@ -2895,6 +2926,8 @@ class ChatViewModel(
                         compressionCount = null,
                         sessionUsage = null,
                         accountUsage = null,
+                        accountUsageFetchedAtMs = null,
+                        isAccountUsageLoading = false,
                         isCompressing = false,
                         compressionStatus = null,
                     )
@@ -3007,9 +3040,17 @@ class ChatViewModel(
                     }
                 _uiState.update { state ->
                     val newTitle = sessions.find { s -> s.id == state.currentSessionId }?.title
+                    val currentRow = sessionsList.firstOrNull { (it["id"] as? String) == state.currentSessionId }
+                    val updatedExplicitProject =
+                        if (currentRow != null && currentRow.containsKey("project_id")) {
+                            currentRow["project_id"] as? String
+                        } else {
+                            state.explicitProjectId
+                        }
                     state.copy(
                         sessions = sessions,
                         chatTitle = newTitle ?: state.chatTitle,
+                        explicitProjectId = updatedExplicitProject,
                     )
                 }
             }
@@ -7481,14 +7522,14 @@ class ChatViewModel(
         createNewSession(project = project?.takeIf { it.launchCwd != null })
     }
 
-    /** Loads the projects the picker offers; an unreachable or older gateway leaves it empty (no picker). */
+    /** Loads active projects (`allProjects` for membership, `startableProjects` for new-chat launch). */
     fun loadStartableProjects() {
         val currentScope = AuthManager.currentDataScope()
         val currentGen = scopeGeneration
         viewModelScope.launch(ioDispatcher) {
-            val projects = projectsSource.fetchProjects()?.startable() ?: return@launch
+            val active = projectsSource.fetchProjects()?.filterNot { it.isArchived } ?: return@launch
             if (scopeGeneration == currentGen && AuthManager.currentDataScope() == currentScope) {
-                _uiState.update { it.copy(startableProjects = projects) }
+                _uiState.update { it.copy(startableProjects = active.startable(), allProjects = active) }
             }
         }
     }
@@ -7501,9 +7542,9 @@ class ChatViewModel(
             viewModelScope.launch(ioDispatcher) {
                 // #1562: events landing while this job is active fold into this single refresh.
                 delay(CHANGE_COALESCE_MS)
-                val projects = projectsSource.fetchProjects()?.startable() ?: return@launch
+                val active = projectsSource.fetchProjects()?.filterNot { it.isArchived } ?: return@launch
                 if (scopeGeneration == currentGen && AuthManager.currentDataScope() == currentScope) {
-                    _uiState.update { it.copy(startableProjects = projects) }
+                    _uiState.update { it.copy(startableProjects = active.startable(), allProjects = active) }
                 }
             }
     }
@@ -7746,6 +7787,21 @@ class ChatViewModel(
     ) {
         if (AuthManager.currentDataScope() == owner && _uiState.value.currentSessionId == sessionId) {
             createNewSession()
+        }
+    }
+
+    internal fun onSessionProjectChanged(
+        owner: DataScope,
+        sessionId: String,
+        storedProjectId: String?,
+    ) {
+        if (AuthManager.currentDataScope() != owner || _uiState.value.currentSessionId != sessionId) return
+        projectMembershipRevision++
+        _uiState.update { state ->
+            state.copy(
+                explicitProjectId = storedProjectId,
+                stagedProject = if (storedProjectId != null) null else state.stagedProject,
+            )
         }
     }
 
@@ -8980,6 +9036,8 @@ class ChatViewModel(
                 compressionCount = null,
                 sessionUsage = null,
                 accountUsage = null,
+                accountUsageFetchedAtMs = null,
+                isAccountUsageLoading = false,
                 // #1433: compaction state belongs to the session being left.
                 isCompressing = false,
                 compressionStatus = null,
@@ -8987,6 +9045,7 @@ class ChatViewModel(
                 composerTextToRestore = null,
                 reactionKind = null,
                 subagentIndicators = emptyList(),
+                delegationOutcomes = emptyList(),
                 todos = emptyList(),
                 backgroundProcesses = emptyList(),
                 killingProcessId = null,
@@ -8997,9 +9056,11 @@ class ChatViewModel(
                 replyTarget = null,
                 stagedProject = null,
                 sessionProjectId = null,
+                explicitProjectId = null,
                 isMovingProject = false,
             )
         }
+        projectMembershipRevision++
         publishPendingSends()
         return generation
     }
@@ -9552,10 +9613,13 @@ class ChatViewModel(
             currentModel.substringAfter('/').equals(rpcModel, ignoreCase = true)
     }
 
+    private var projectMembershipRevision = 0L
+
     private data class AccountUsageDetail(
         val costUsd: Double?,
         val costStatus: String?,
         val provider: String?,
+        val projectId: String?,
     )
 
     private suspend fun fetchAccountUsage(runtimeId: String): AccountUsageResponse? {
@@ -9603,7 +9667,7 @@ class ChatViewModel(
         }
     }
 
-    fun refreshAccountUsage() {
+    fun refreshAccountUsage(force: Boolean = false) {
         val state = _uiState.value
         val sessionId = state.currentSessionId ?: return
         val runtimeId = runtimeSessionId ?: return
@@ -9629,87 +9693,117 @@ class ChatViewModel(
                     .orEmpty(),
             ).joinToString("\u001f")
         val now = System.currentTimeMillis()
-        if (key == accountUsageLastFetchKey && now - accountUsageLastFetchMs < ACCOUNT_USAGE_REFRESH_MS) return
+        if (!force && key == accountUsageLastFetchKey && now - accountUsageLastFetchMs < ACCOUNT_USAGE_REFRESH_MS) {
+            return
+        }
 
         accountUsageLastFetchKey = key
         accountUsageLastFetchMs = now
         accountUsageJob?.cancel()
         val requestSequence = accountUsageRequestSequence.incrementAndGet()
+        val capturedProjectRev = projectMembershipRevision
+        if (force) {
+            _uiState.update { current ->
+                if (current.currentSessionId == sessionId && sessionGeneration == capturedGeneration) {
+                    current.copy(isAccountUsageLoading = true)
+                } else {
+                    current
+                }
+            }
+        }
         accountUsageJob =
             viewModelScope.launch(ioDispatcher) {
-                val accountDeferred = async { fetchAccountUsage(runtimeId) }
-                val detailDeferred =
-                    async {
-                        try {
-                            when (
-                                val detailResult =
-                                    safeApiRead {
-                                        ApiClient.hermesApi.getSessionDetail(
-                                            sessionId,
-                                            profile,
-                                        )
-                                    }
-                            ) {
-                                is NetworkResult.Success -> {
-                                    val detail = detailResult.data
-                                    val actual = detail.actual_cost_usd?.takeIf { it.isFinite() && it >= 0.0 }
-                                    val estimated = detail.estimated_cost_usd?.takeIf { it.isFinite() && it > 0.0 }
-                                    val (costUsd, costStatus) =
-                                        when {
-                                            actual != null -> actual to "actual"
-                                            estimated != null -> estimated to "estimated"
-                                            else -> null to null
+                try {
+                    val accountDeferred = async { fetchAccountUsage(runtimeId) }
+                    val detailDeferred =
+                        async {
+                            try {
+                                when (
+                                    val detailResult =
+                                        safeApiRead {
+                                            ApiClient.hermesApi.getSessionDetail(
+                                                sessionId,
+                                                profile,
+                                            )
                                         }
-                                    val provider = detail.billing_provider?.trim()?.takeIf { it.isNotBlank() }
-                                    if (costUsd != null || provider != null) {
+                                ) {
+                                    is NetworkResult.Success -> {
+                                        val detail = detailResult.data
+                                        val actual = detail.actual_cost_usd?.takeIf { it.isFinite() && it >= 0.0 }
+                                        val estimated = detail.estimated_cost_usd?.takeIf { it.isFinite() && it > 0.0 }
+                                        val (costUsd, costStatus) =
+                                            when {
+                                                actual != null -> actual to "actual"
+                                                estimated != null -> estimated to "estimated"
+                                                else -> null to null
+                                            }
+                                        val provider = detail.billing_provider?.trim()?.takeIf { it.isNotBlank() }
                                         AccountUsageDetail(
                                             costUsd = costUsd,
                                             costStatus = costStatus,
                                             provider = provider,
+                                            projectId = detail.project_id,
                                         )
-                                    } else {
+                                    }
+
+                                    is NetworkResult.Failure -> {
                                         null
                                     }
                                 }
-
-                                is NetworkResult.Failure -> {
-                                    null
-                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                null
                             }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            null
+                        }
+                    val accountResult = accountDeferred.await()
+                    val detailInfo = detailDeferred.await()
+                    if (accountResult == null && detailInfo == null) return@launch
+                    val fetchedAtMs = if (accountResult != null) System.currentTimeMillis() else null
+                    _uiState.update { current ->
+                        if (
+                            requestSequence != accountUsageRequestSequence.get() ||
+                            current.currentSessionId != sessionId ||
+                            runtimeSessionId != runtimeId ||
+                            sessionGeneration != capturedGeneration ||
+                            runCatching { AuthManager.currentDataScope() }.getOrNull() != scope
+                        ) {
+                            current
+                        } else {
+                            val hasUsageDetail =
+                                detailInfo != null && (detailInfo.costUsd != null || detailInfo.provider != null)
+                            val updatedUsage =
+                                if (hasUsageDetail) {
+                                    val base = current.sessionUsage ?: UsageSnapshotResponse()
+                                    base.copy(
+                                        provider = detailInfo.provider ?: base.provider,
+                                        costUsd = detailInfo.costUsd ?: base.costUsd,
+                                        costStatus = detailInfo.costStatus ?: base.costStatus,
+                                    )
+                                } else {
+                                    current.sessionUsage
+                                }
+                            val updatedExplicitProject =
+                                if (detailInfo != null && projectMembershipRevision == capturedProjectRev) {
+                                    detailInfo.projectId
+                                } else {
+                                    current.explicitProjectId
+                                }
+                            current.copy(
+                                accountUsage = accountResult ?: current.accountUsage,
+                                accountUsageFetchedAtMs = fetchedAtMs ?: current.accountUsageFetchedAtMs,
+                                sessionUsage = updatedUsage,
+                                explicitProjectId = updatedExplicitProject,
+                            )
                         }
                     }
-                val accountResult = accountDeferred.await()
-                val detailInfo = detailDeferred.await()
-                if (accountResult == null && detailInfo == null) return@launch
-                _uiState.update { current ->
-                    if (
-                        requestSequence != accountUsageRequestSequence.get() ||
-                        current.currentSessionId != sessionId ||
-                        runtimeSessionId != runtimeId ||
-                        sessionGeneration != capturedGeneration ||
-                        runCatching { AuthManager.currentDataScope() }.getOrNull() != scope
-                    ) {
-                        current
-                    } else {
-                        val updatedUsage =
-                            if (detailInfo != null) {
-                                val base = current.sessionUsage ?: UsageSnapshotResponse()
-                                base.copy(
-                                    provider = detailInfo.provider ?: base.provider,
-                                    costUsd = detailInfo.costUsd ?: base.costUsd,
-                                    costStatus = detailInfo.costStatus ?: base.costStatus,
-                                )
-                            } else {
-                                current.sessionUsage
-                            }
-                        current.copy(
-                            accountUsage = accountResult ?: current.accountUsage,
-                            sessionUsage = updatedUsage,
-                        )
+                } finally {
+                    _uiState.update { current ->
+                        if (requestSequence == accountUsageRequestSequence.get() && current.isAccountUsageLoading) {
+                            current.copy(isAccountUsageLoading = false)
+                        } else {
+                            current
+                        }
                     }
                 }
             }
@@ -9721,6 +9815,7 @@ class ChatViewModel(
         accountUsageLastFetchKey = null
         accountUsageLastFetchMs = 0L
         accountUsageRequestSequence.incrementAndGet()
+        _uiState.update { if (it.isAccountUsageLoading) it.copy(isAccountUsageLoading = false) else it }
     }
 
     /**
@@ -9800,7 +9895,11 @@ class ChatViewModel(
                                 return@async null
                             }
                             try {
-                                wsClient.call(RpcMethods.SESSION_CONTEXT_BREAKDOWN, SessionIdParams(rpcSessionId))
+                                wsClient.call(
+                                    RpcMethods.SESSION_CONTEXT_BREAKDOWN,
+                                    SessionIdParams(rpcSessionId),
+                                    suppressErrorEvent = true,
+                                )
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Exception) {
@@ -9822,7 +9921,11 @@ class ChatViewModel(
                                 null
                             } else {
                                 try {
-                                    wsClient.call(RpcMethods.SESSION_USAGE, SessionIdParams(rpcSessionId))
+                                    wsClient.call(
+                                        RpcMethods.SESSION_USAGE,
+                                        SessionIdParams(rpcSessionId),
+                                        suppressErrorEvent = true,
+                                    )
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (_: Exception) {
@@ -10230,7 +10333,8 @@ class ChatViewModel(
         action: String,
         requestId: String? = null,
         reason: String? = null,
-    ) = approvalsDelegate.respondToApproval(action, requestId, reason)
+        include: List<Int>? = null,
+    ) = approvalsDelegate.respondToApproval(action, requestId, reason, include)
 
     // ── Sudo / secret prompt flow (issue #524) ──────────────────────────
 

@@ -1,5 +1,6 @@
 package com.m57.hermescontrol.data.config
 
+import com.m57.hermescontrol.assistant.AssistantLaunchMode
 import com.m57.hermescontrol.data.model.BusySendMode
 import com.m57.hermescontrol.data.model.PinnedModel
 import com.m57.hermescontrol.data.model.TtsMode
@@ -32,6 +33,9 @@ data class ServerStoreState(
     val promptSuggestionsEnabled: Boolean = true,
     val busySendMode: BusySendMode = BusySendMode.CORRECT,
     val voiceInputMode: VoiceInputMode = VoiceInputMode.GATEWAY,
+    // What the Android digital-assistant gesture opens: Live Voice (listening)
+    // or a mic-armed new chat.
+    val assistantLaunchMode: AssistantLaunchMode = AssistantLaunchMode.LIVE_VOICE,
     val ttsMode: TtsMode = TtsMode.GATEWAY,
     val autoSpeakReplies: Boolean = false,
     val typingEffectDelayMs: Int = 30,
@@ -48,8 +52,17 @@ data class ServerStoreState(
     val keepScreenAwake: Boolean = false,
     val keepConnectedInBackground: Boolean = false,
     // Notify when a non-cron session finishes while the app is backgrounded.
-    // Needs a live background connection, so it implies the keep-connected lease.
+    // Needs a live background connection unless UnifiedPush-only mode is active
+    // on a profile with a registered push endpoint.
     val notifySessionCompletions: Boolean = false,
+    // Notify when a delegated subagent session completes while session completion
+    // alerts are enabled. Default on to preserve existing behavior; turning it off
+    // mutes subagent replies while keeping parent replies, questions, and approvals.
+    val notifySubagentCompletions: Boolean = true,
+    // When enabled alongside notifySessionCompletions, suppress the background
+    // WebSocket lease whenever the active scope has a registered UnifiedPush
+    // endpoint so replies arrive via push without holding an idle socket open.
+    val notifySessionPushOnly: Boolean = false,
     // Notify when a scheduled cron job finishes while the app is backgrounded.
     // Independent opt-in (default off) so frequent sentinel jobs do not spam
     // session-completion alerts. Also implies the keep-connected lease.
