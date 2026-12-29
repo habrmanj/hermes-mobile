@@ -8764,11 +8764,49 @@ class ChatViewModelTest {
         }
 
     @Test
+    fun reopeningDuringSpokenReplyWriteRestoresBothLines() =
+        runTest(testDispatcher) {
+            every { AuthManager.currentDataScope() } returns TEST_OWNER
+            val gate = CompletableDeferred<Unit>()
+            var writes = -1
+            val factory =
+                ChatPersistenceRepository.Factory { scope ->
+                    ChatPersistenceRepository(requireNotNull(scope)) {
+                        if (writes >= 0 && ++writes == 2) gate.await()
+                        fakeRepo.dao
+                    }
+                }
+            val (vm, id) = createViewModelWithSession(repository = factory)
+            val append = vm.beginLiveVoiceHistory()
+            val question =
+                ChatMessage(
+                    role = MessageRole.USER,
+                    content = "Question",
+                    messageProvenance = MessageProvenance.LOCAL_VOICE,
+                )
+            writes = 0
+            append(question)
+            append(question.copy(id = "reply", role = MessageRole.ASSISTANT, content = "Reply"))
+            runCurrent()
+            assertEquals(2, writes)
+            vm.switchSession("other")
+            advanceUntilIdle()
+            vm.switchSession(id)
+            advanceUntilIdle()
+            gate.complete(Unit)
+            advanceUntilIdle()
+            val spoken =
+                vm.uiState.value.messages
+                    .filter { it.messageProvenance == MessageProvenance.LOCAL_VOICE }
+            assertEquals(listOf("Question", "Reply"), spoken.map { it.content })
+        }
+
+    @Test
     fun liveVoiceHistoryPersistsInTheOpeningChatAndIgnoresLaterOwners() =
         runTest {
-            val (viewModel, sessionId) = createViewModelWithSession()
-            val owner = DataScope("connection", "https://example.test", "main")
+            val owner = TEST_OWNER
             every { AuthManager.currentDataScope() } returns owner
+            val (viewModel, sessionId) = createViewModelWithSession()
             val append = viewModel.beginLiveVoiceHistory()
             val question =
                 ChatMessage(

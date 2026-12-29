@@ -230,7 +230,7 @@ class ChatVoiceLiveDelegateTest {
 
             assertEquals(listOf("Can you hear me?", "Yes I can."), saved.map { it.content })
             assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), saved.map { it.role })
-            val repository = ChatPersistenceRepository(FakeChatMessageDao())
+            val repository = ChatPersistenceRepository(scopeA, FakeChatMessageDao())
             repository.persistMessages(saved, "chat")
             val restored = mergeCachedTranscriptPage(repository.loadPage("chat", null, 50).messages, emptyList())
             assertEquals(saved.map { it.id }, restored.map { it.id })

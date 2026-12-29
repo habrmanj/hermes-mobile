@@ -671,7 +671,17 @@ class ChatViewModel(
     private val _uiState =
         MutableStateFlow(ChatUiState(composerScope = runCatching { AuthManager.currentDataScope() }.getOrNull()))
     private val localTranscriptAppendLock = Any()
-    private var localTranscriptPersistenceTail: Job? = null
+    private val localTranscriptWrites = mutableMapOf<Pair<String?, String>, Job>()
+
+    private fun trackTranscriptWrite(
+        key: Pair<String?, String>,
+        job: Job,
+    ) {
+        localTranscriptWrites[key] = job
+        job.invokeOnCompletion {
+            synchronized(localTranscriptAppendLock) { localTranscriptWrites.remove(key, job) }
+        }
+    }
 
     /** Guarded by localTranscriptAppendLock; advanced only after the RPC replacement commits. */
     private val compressedHistoryEpochs = mutableMapOf<Pair<String?, String>, Pair<Long, Long>>()
@@ -718,7 +728,7 @@ class ChatViewModel(
         val opening = _uiState.value
         val sessionId = opening.currentSessionId ?: return {}
         val owner = AuthManager.currentDataScope() ?: return {}
-        if (opening.isReadOnlyTranscript) return {}
+        if (opening.isReadOnlyTranscript || opening.composerScope != owner) return {}
         return { message ->
             viewModelScope.launch {
                 val current = _uiState.value
@@ -6532,12 +6542,12 @@ class ChatViewModel(
                 }
                 val capturedMessage = placed
                 val capturedSessionId = sessionId
-                val previousWrite = localTranscriptPersistenceTail
                 val capturedOwner = owner
                 val key = capturedSessionId?.let { capturedOwner?.persistentKey() to it }
                 val capturedEpoch = key?.let { compressedHistoryEpochs[it]?.first } ?: 0L
                 val job =
-                    if (persist && capturedSessionId != null) {
+                    if (persist && capturedSessionId != null && key != null) {
+                        val previousWrite = localTranscriptWrites[key]
                         viewModelScope
                             .launch(ioDispatcher, start = CoroutineStart.LAZY) {
                                 previousWrite?.join()
@@ -6579,7 +6589,7 @@ class ChatViewModel(
                                         }
                                     }
                                 }
-                            }.also { localTranscriptPersistenceTail = it }
+                            }.also { trackTranscriptWrite(key, it) }
                     } else {
                         null
                     }
@@ -7085,7 +7095,7 @@ class ChatViewModel(
                 .maxOrNull() ?: -1L
         val barrier =
             synchronized(localTranscriptAppendLock) {
-                val predecessor = localTranscriptPersistenceTail
+                val predecessor = localTranscriptWrites[key]
                 viewModelScope
                     .async(ioDispatcher, start = CoroutineStart.LAZY) {
                         predecessor?.join()
@@ -7128,7 +7138,7 @@ class ChatViewModel(
                             }
                         }
                         true
-                    }.also { localTranscriptPersistenceTail = it }
+                    }.also { trackTranscriptWrite(key, it) }
             }
         barrier.start()
         return barrier.await()
@@ -8596,6 +8606,12 @@ class ChatViewModel(
         isCurrent: () -> Boolean = { isCurrentSessionRequest(sessionId, generation) },
     ): Boolean {
         val before = cacheCursor
+        if (before == null) {
+            // A quick reopen must not read half a conversation while its last local append is pending.
+            val key = _uiState.value.composerScope?.persistentKey() to sessionId
+            synchronized(localTranscriptAppendLock) { localTranscriptWrites[key] }?.join()
+            if (!isCurrent()) return false
+        }
         // Room suspend queries own their IO executor; entity mapping/dedup runs on Default.
         val page =
             withContext(historyDispatcher) { history?.loadPage(sessionId, before, MESSAGE_PAGE_SIZE) }

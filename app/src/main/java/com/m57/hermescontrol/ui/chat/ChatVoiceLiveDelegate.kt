@@ -417,9 +417,9 @@ class ChatVoiceLiveDelegate(
                 }
 
                 val voiceContext = (heard.context + words.restatement).trim().ifEmpty { null }
-                history?.flushBefore(heard.through)
+                history?.flushBefore(heard.requestFragments.firstOrNull())
                 val submitResult = submitDelegatedPrompt(prompt, voiceContext, generation)
-                if (submitResult.accepted) history?.delegated(heard.through)
+                if (submitResult.accepted) history?.delegated(heard.requestFragments)
                 if (generation != delegationGen.get()) return
                 if (submitResult.voiceStopped) {
                     endCall("voice_stopped")

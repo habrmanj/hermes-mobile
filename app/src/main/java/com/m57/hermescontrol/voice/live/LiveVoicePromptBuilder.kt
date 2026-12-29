@@ -13,6 +13,8 @@ data class VoiceLiveDelegationTurn(
     val context: String,
     /** The last user fragment this turn took, so a later delegation never re-files it. */
     val through: LiveTranscriptFragment?,
+    /** The exact deltas represented by the request, excluding already answered questions. */
+    val requestFragments: List<LiveTranscriptFragment> = emptyList(),
 )
 
 /** What a delegation's chat turn says, plus the model-only restatement line. */
@@ -240,21 +242,19 @@ object LiveVoicePromptBuilder {
         context: List<LiveTranscriptFragment>,
         delegatedThrough: LiveTranscriptFragment? = null,
     ): VoiceLiveDelegationTurn {
-        val turns = mergeTurns(context)
-        val fresh =
-            if (delegatedThrough == null) {
-                turns
-            } else {
-                val index = context.lastIndexOf(delegatedThrough)
-                if (index >= 0) mergeTurns(context.subList(index + 1, context.size)) else turns
-            }
-
+        val previous = delegatedThrough?.let { context.indexOfLast { fragment -> fragment === it } } ?: -1
+        val fragments = context.drop(previous + 1)
+        val fresh = mergeTurns(fragments)
+        var firstRequestIndex = fragments.size
         val requestParts = ArrayDeque<String>()
         for (index in fresh.indices.reversed()) {
             val turn = fresh[index]
             if (turn.speaker == LiveSpeaker.USER) {
                 val text = clean(turn.text)
-                if (text.isNotEmpty()) requestParts.addFirst(text)
+                if (text.isNotEmpty()) {
+                    firstRequestIndex = turn.startIndex
+                    requestParts.addFirst(text)
+                }
             } else if (requestParts.isNotEmpty() && answered(fresh.getOrNull(index - 1), turn)) {
                 break
             }
@@ -266,6 +266,7 @@ object LiveVoicePromptBuilder {
             said = prompt,
             context = transcriptText(context),
             through = context.lastOrNull { it.speaker == LiveSpeaker.USER } ?: delegatedThrough,
+            requestFragments = fragments.drop(firstRequestIndex).filter { it.speaker == LiveSpeaker.USER },
         )
     }
 
@@ -396,18 +397,19 @@ object LiveVoicePromptBuilder {
     }
 
     private class Turn(
+        val startIndex: Int,
         val speaker: LiveSpeaker,
         var text: String,
     )
 
     private fun mergeTurns(fragments: List<LiveTranscriptFragment>): List<Turn> {
         val turns = mutableListOf<Turn>()
-        for (fragment in fragments) {
+        for ((index, fragment) in fragments.withIndex()) {
             val last = turns.lastOrNull()
             if (last != null && last.speaker == fragment.speaker) {
                 last.text += fragment.text
             } else {
-                turns += Turn(fragment.speaker, fragment.text)
+                turns += Turn(index, fragment.speaker, fragment.text)
             }
         }
         return turns

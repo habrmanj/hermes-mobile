@@ -2,6 +2,7 @@ package com.m57.hermescontrol.ui.chat
 
 import com.m57.hermescontrol.voice.live.LiveSpeaker
 import com.m57.hermescontrol.voice.live.LiveTranscriptFragment
+import java.util.IdentityHashMap
 
 /**
  * Collect direct speech from one GPT-Live call independently of the rolling caption window.
@@ -11,44 +12,33 @@ import com.m57.hermescontrol.voice.live.LiveTranscriptFragment
 internal class GptLiveHistory(
     private val append: (ChatMessage) -> Unit,
 ) {
-    private class Line(
-        var last: LiveTranscriptFragment,
-        val text: StringBuilder = StringBuilder(),
-    )
-
-    private val lines = mutableListOf<Line>()
+    private val pending = mutableListOf<LiveTranscriptFragment>()
     private var finished = false
 
     @Synchronized
     fun record(fragment: LiveTranscriptFragment) {
         if (finished || fragment.relayed || fragment.text.isEmpty()) return
-        val previous = lines.lastOrNull()?.last
-        if (previous == null || previous.speaker != fragment.speaker ||
-            previous.utterance != fragment.utterance || previous.item != fragment.item
-        ) {
-            lines += Line(fragment)
-        }
-        // A delta can be part of a word or just the space between words.
-        lines.last().text.append(fragment.text)
-        lines.last().last = fragment
+        pending += fragment
     }
 
-    /** Place earlier direct exchanges before the gateway's new prompt in the same chat. */
-    fun flushBefore(through: LiveTranscriptFragment?) {
+    /** Publish only earlier speech. A refused handoff must keep the original request. */
+    fun flushBefore(first: LiveTranscriptFragment?) {
         val ready =
             synchronized(this) {
-                val index = lines.indexOfLast { it.last === through }
+                val index = pending.indexOfFirst { it === first }
                 if (index <= 0) return
-                val earlier = lines.subList(0, index)
+                val earlier = pending.subList(0, index)
                 earlier.toList().also { earlier.clear() }
             }
         publish(ready)
     }
 
     @Synchronized
-    fun delegated(through: LiveTranscriptFragment?) {
-        // The accepted prompt already has a chat row. Keep identical words from other turns.
-        lines.removeAll { it.last === through }
+    fun delegated(request: List<LiveTranscriptFragment>) {
+        // A later utterance may be identical, or arrive before this handoff runs.
+        val submitted = IdentityHashMap<LiveTranscriptFragment, Unit>()
+        request.forEach { submitted[it] = Unit }
+        pending.removeAll { submitted.containsKey(it) }
     }
 
     fun finish() {
@@ -56,18 +46,31 @@ internal class GptLiveHistory(
             synchronized(this) {
                 if (finished) return
                 finished = true
-                lines.toList().also { lines.clear() }
+                pending.toList().also { pending.clear() }
             }
         publish(remaining)
     }
 
-    private fun publish(ready: List<Line>) {
-        for (line in ready) {
-            val text = line.text.toString().trim()
+    private fun LiveTranscriptFragment.continues(previous: LiveTranscriptFragment): Boolean =
+        speaker == previous.speaker && utterance == previous.utterance && item == previous.item
+
+    private fun publish(ready: List<LiveTranscriptFragment>) {
+        // Stable ordering retains wire order for deltas with the same speech time.
+        val ordered = ready.sortedBy { it.startMs }
+        var index = 0
+        while (index < ordered.size) {
+            val first = ordered[index++]
+            val text =
+                buildString {
+                    append(first.text)
+                    while (index < ordered.size && ordered[index].continues(first)) {
+                        append(ordered[index++].text)
+                    }
+                }.trim()
             if (text.isEmpty()) continue
             append(
                 ChatMessage(
-                    role = if (line.last.speaker == LiveSpeaker.USER) MessageRole.USER else MessageRole.ASSISTANT,
+                    role = if (first.speaker == LiveSpeaker.USER) MessageRole.USER else MessageRole.ASSISTANT,
                     content = text,
                     messageProvenance = MessageProvenance.LOCAL_VOICE,
                 ),
